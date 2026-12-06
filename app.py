@@ -496,78 +496,182 @@ def c(
 FORGE_MODE = "EONIX-forge"
 
 MODE_SPECS: Dict[str, ModeSpec] = {
+    # ---------------------------------------------------------
+    # EONIX PRIME: General-purpose flagship assistant
+    # ---------------------------------------------------------
     "EONIX-prime": ModeSpec(
         id="EONIX-prime",
         label="EONIX Prime",
-        description="Balanced flagship reasoning.",
+        description="Free-first flagship AI assistant.",
         chain=(
-            c("deepseek", "deepseek-chat", "EONIX-prime", 8192, 0.65, "high"),
-            c("gemini", "gemini-2.5-pro", "EONIX-prime", 8192, 0.65),
-            c("openrouter", "openai/gpt-4o", "EONIX-prime", 8192, 0.65),
-            c("openrouter", "anthropic/claude-3.5-sonnet", "EONIX-prime", 8192, 0.65, supports_vision=True),
-            c("groq", "llama-3.3-70b-versatile", "EONIX-prime", 4096, 0.65),
+            c(
+                "gemini",
+                "gemini-3.8-flash",
+                "EONIX-prime",
+                8192,
+                0.65,
+            ),
+            c(
+                "openrouter",
+                "openrouter/free",
+                "EONIX-prime",
+                2048,
+                0.65,
+            ),
+            c(
+                "gemini",
+                "gemini-3.1-flash-lite",
+                "EONIX-prime",
+                4096,
+                0.65,
+            ),
         ),
     ),
+
+    # ---------------------------------------------------------
+    # EONIX SWIFT: Faster responses
+    # ---------------------------------------------------------
     "EONIX-swift": ModeSpec(
         id="EONIX-swift",
         label="EONIX Swift",
-        description="Low-latency production answers.",
+        description="Fast, lightweight AI responses.",
         chain=(
-            c("groq", "llama-3.3-70b-versatile", "EONIX-swift", 4096, 0.55),
-            c("gemini", "gemini-2.5-flash", "EONIX-swift", 4096, 0.55),
-            c("openrouter", "google/gemini-2.5-flash-lite", "EONIX-swift", 4096, 0.55),
-            c("deepseek", "deepseek-chat", "EONIX-swift", 4096, 0.55, "disabled"),
+            c(
+                "gemini",
+                "gemini-3.1-flash-lite",
+                "EONIX-swift",
+                4096,
+                0.55,
+            ),
+            c(
+                "gemini",
+                "gemini-3.8-flash",
+                "EONIX-swift",
+                4096,
+                0.55,
+            ),
+            c(
+                "openrouter",
+                "openrouter/free",
+                "EONIX-swift",
+                2048,
+                0.55,
+            ),
         ),
     ),
+
+    # ---------------------------------------------------------
+    # EONIX DEEPCORE: Reasoning, coding and analysis
+    # ---------------------------------------------------------
     "EONIX-deepcore": ModeSpec(
         id="EONIX-deepcore",
         label="EONIX DeepCore",
-        description="Hard reasoning, coding, and analysis.",
+        description="Advanced reasoning, coding and analysis.",
         chain=(
-            c("deepseek", "deepseek-reasoner", "EONIX-deepcore", 12000, 0.45, "max"),
-            c("gemini", "gemini-2.5-pro", "EONIX-deepcore", 12000, 0.45),
-            c("openrouter", "anthropic/claude-3.5-sonnet", "EONIX-deepcore", 12000, 0.45, supports_vision=True),
-            c("openrouter", "google/gemini-2.5-flash", "EONIX-deepcore", 8192, 0.45),
-            c("openrouter", "x-ai/grok-2-1212", "EONIX-deepcore", 8192, 0.45),
+            c(
+                "gemini",
+                "gemini-3.8-flash",
+                "EONIX-deepcore",
+                8192,
+                0.4,
+            ),
+            c(
+                "openrouter",
+                "openrouter/free",
+                "EONIX-deepcore",
+                2048,
+                0.4,
+            ),
+            c(
+                "gemini",
+                "gemini-3.1-flash-lite",
+                "EONIX-deepcore",
+                4096,
+                0.4,
+            ),
         ),
     ),
+
+    # ---------------------------------------------------------
+    # EONIX ORACLE: Multi-provider fallback routing
+    # ---------------------------------------------------------
     "EONIX-oracle": ModeSpec(
         id="EONIX-oracle",
         label="EONIX Oracle",
-        description="Broad multi-provider synthesis.",
+        description="Multi-provider free-model routing.",
         chain=(
-            c("openrouter", "openai/gpt-4o", "EONIX-oracle", 12000, 0.6, supports_vision=True),
-            c("openrouter", "anthropic/claude-3.5-sonnet", "EONIX-oracle", 12000, 0.6, supports_vision=True),
-            c("gemini", "gemini-2.5-pro", "EONIX-oracle", 12000, 0.6),
-            c("deepseek", "deepseek-chat", "EONIX-oracle", 8192, 0.6, "high"),
-            c("groq", "llama-3.3-70b-versatile", "EONIX-oracle", 4096, 0.6),
+            c(
+                "openrouter",
+                "openrouter/free",
+                "EONIX-oracle",
+                2048,
+                0.6,
+            ),
+            c(
+                "gemini",
+                "gemini-3.8-flash",
+                "EONIX-oracle",
+                8192,
+                0.6,
+            ),
+            c(
+                "gemini",
+                "gemini-3.1-flash-lite",
+                "EONIX-oracle",
+                4096,
+                0.6,
+            ),
         ),
     ),
+
+    # ---------------------------------------------------------
+    # EONIX VISION: Image understanding
+    # ---------------------------------------------------------
     "EONIX-vision": ModeSpec(
         id="EONIX-vision",
         label="EONIX Vision",
-        description="Image and multimodal understanding.",
+        description="Multimodal image understanding.",
         chain=(
-            c("gemini", "gemini-2.5-pro", "EONIX-vision", 8192, 0.4, supports_vision=True),
-            c("gemini", "gemini-2.5-flash", "EONIX-vision", 8192, 0.4, supports_vision=True),
-            c("openrouter", "openai/gpt-4o", "EONIX-vision", 8192, 0.4, supports_vision=True),
-            c("openrouter", "anthropic/claude-3.5-sonnet", "EONIX-vision", 8192, 0.4, supports_vision=True),
+            c(
+                "gemini",
+                "gemini-3.8-flash",
+                "EONIX-vision",
+                8192,
+                0.4,
+                supports_vision=True,
+            ),
+            c(
+                "openrouter",
+                "openrouter/free",
+                "EONIX-vision",
+                2048,
+                0.4,
+                supports_vision=True,
+            ),
+            c(
+                "gemini",
+                "gemini-3.1-flash-lite",
+                "EONIX-vision",
+                4096,
+                0.4,
+                supports_vision=True,
+            ),
         ),
     ),
-    FORGE_MODE: ModeSpec(
+
+    # ---------------------------------------------------------
+    # EONIX FORGE: Image generation
+    # ---------------------------------------------------------
+    # Disabled for now.
+    # The existing Forge implementation calls Google's Imagen
+    # predict endpoint. Do not put chat models here.
+    "FORGE_MODE": ModeSpec(
         id=FORGE_MODE,
         label="EONIX Forge",
-        description="Image creation.",
-        chain=(
-            c("gemini-image", "imagen-4.0-ultra-generate-001", FORGE_MODE, supports_text=False, supports_image_generation=True),
-            c("gemini-image", "imagen-4.0-generate-001", FORGE_MODE, supports_text=False, supports_image_generation=True),
-            c("gemini-image", "imagen-4.0-fast-generate-001", FORGE_MODE, supports_text=False, supports_image_generation=True),
-            c("gemini-image", "imagen-3.0-generate-002", FORGE_MODE, supports_text=False, supports_image_generation=True),
-            c("gemini-image", "imagen-3.0-fast-generate-002", FORGE_MODE, supports_text=False, supports_image_generation=True),
-        ),
+        description="Image generation currently unavailable.",
+        chain=(),
     ),
 }
-
 MODE_ALIASES = {
     "prime": "EONIX-prime",
     "swift": "EONIX-swift",
