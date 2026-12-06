@@ -671,6 +671,7 @@ MODE_SPECS: Dict[str, ModeSpec] = {
         description="Image generation currently unavailable.",
         chain=(),
     ),
+}
 MODE_ALIASES = {
     "prime": "EONIX-prime",
     "swift": "EONIX-swift",
