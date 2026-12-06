@@ -665,13 +665,12 @@ MODE_SPECS: Dict[str, ModeSpec] = {
     # Disabled for now.
     # The existing Forge implementation calls Google's Imagen
     # predict endpoint. Do not put chat models here.
-    "FORGE_MODE": ModeSpec(
+      FORGE_MODE: ModeSpec(
         id=FORGE_MODE,
         label="EONIX Forge",
         description="Image generation currently unavailable.",
         chain=(),
     ),
-}
 MODE_ALIASES = {
     "prime": "EONIX-prime",
     "swift": "EONIX-swift",
