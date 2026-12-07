@@ -1,8 +1,8 @@
 <!DOCTYPE html>
 <html lang="en" data-theme="dark" data-accent="cyan" data-density="comfortable">
 <head>
-  <meta charset="UTF-8">
     <meta name="google-site-verification" content="hIRR-oGbAUQZ-uUo-y7-bzpEjhDxhKANZJ-owPRBNl8" />
+  <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="theme-color" content="#08090d">
   <title>EONIX: Executive Operational Network for Intelligence & eXecution</title>
@@ -1105,6 +1105,31 @@
     @media (max-width: 560px) { .stats-grid, .settings-grid { grid-template-columns: 1fr !important; } .dialog { width: 100% !important; max-height: 92dvh; border-radius: 18px 18px 0 0 !important; } .send-button { min-width: 56px; } }
     @media (hover: none) { .tilt { transform: none !important; } }
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition-duration: .01ms !important; } }
+    /* ===== Markdown rendering ===== */
+    .message-content.md { white-space: normal; line-height: 1.65; }
+    .md p, .md ul, .md ol, .md blockquote, .md .md-table-wrap, .md pre, .md h3, .md h4, .md h5, .md h6 { margin: 0 0 12px; white-space: normal; }
+    .md > :last-child { margin-bottom: 0; }
+    .md p + p { margin-top: 0; }
+    .md strong { color: var(--text); font-weight: 800; }
+    .md em { color: var(--text-2); }
+    .md a { color: var(--accent); text-underline-offset: 3px; }
+    .md .md-h { font-weight: 800; letter-spacing: .01em; color: var(--accent); }
+    .md h3 { font-size: 1.15em; } .md h4 { font-size: 1.05em; } .md h5, .md h6 { font-size: 1em; }
+    .md ul, .md ol { padding-left: 1.4em; } .md li { margin: 4px 0; } .md li::marker { color: var(--accent); }
+    .md code { font-family: "JetBrains Mono", Consolas, "Courier New", monospace; font-size: .88em; padding: 2px 6px; border-radius: 6px;
+      background: rgba(var(--accent-rgb), .12); border: 1px solid rgba(var(--accent-rgb), .22); color: var(--accent); }
+    .md pre.md-code { position: relative; padding: 30px 14px 12px; border-radius: 12px; overflow-x: auto; background: rgba(0,0,0,.45); border: 1px solid var(--border); }
+    .md pre.md-code code { padding: 0; border: 0; background: none; color: var(--text); white-space: pre; display: block; }
+    .md .md-lang { position: absolute; top: 8px; left: 14px; font-size: 11px; text-transform: uppercase; letter-spacing: .1em; color: var(--text-3); }
+    .md .md-copy { position: absolute; top: 6px; right: 8px; padding: 3px 10px; font-size: 11px; border-radius: 8px; color: var(--text-2); background: var(--panel-soft); border: 1px solid var(--border); }
+    .md .md-copy:hover { color: var(--accent); border-color: var(--accent); }
+    .md blockquote { padding: 8px 14px; border-left: 3px solid var(--accent); background: rgba(var(--accent-rgb), .08); border-radius: 0 10px 10px 0; color: var(--text-2); }
+    .md hr { border: 0; height: 1px; margin: 14px 0; background: linear-gradient(90deg, transparent, rgba(var(--accent-rgb), .5), transparent); }
+    .md .md-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; background: rgba(0,0,0,.2); }
+    .md table { width: 100%; border-collapse: collapse; font-size: .94em; }
+    .md th, .md td { padding: 9px 12px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+    .md th { background: rgba(var(--accent-rgb), .14); color: var(--accent); font-weight: 800; white-space: nowrap; }
+    .md tbody tr:last-child td { border-bottom: 0; } .md tbody tr:hover td { background: var(--panel-soft); }
   </style>
 </head>
 <body>
@@ -2317,12 +2342,79 @@
       container.appendChild(board);
     }
 
-    function renderMessageContent(container, text) {
-      String(text || "").split(/\n{2,}/).forEach(paragraph => {
-        if (!paragraph.trim()) return;
-        const p = document.createElement("p");
-        p.textContent = paragraph;
-        container.appendChild(p);
+    function mdInline(raw) {
+      const codes = [];
+      let s = escapeHtml(raw).replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
+      s = s.replace(/\*\*\*([^*\n]+)\*\*\*/g, "<strong><em>$1</em></strong>")
+           .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+           .replace(/__([^_\n]+)__/g, "<strong>$1</strong>")
+           .replace(/(^|[^*\w])\*([^*\s][^*\n]*?)\*(?!\w)/g, "$1<em>$2</em>")
+           .replace(/~~([^~\n]+)~~/g, "<del>$1</del>")
+           .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+      return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[i]}</code>`);
+    }
+
+    function mdToHtml(text) {
+      const lines = String(text || "").replace(/\r/g, "").split("\n");
+      const out = [];
+      let i = 0;
+      const isTableSep = l => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l || "");
+      const cells = l => l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+      while (i < lines.length) {
+        const line = lines[i];
+        if (!line.trim()) { i++; continue; }
+        let m;
+        if ((m = line.match(/^\s*```(\w*)/))) { // code block
+          const buf = []; i++;
+          while (i < lines.length && !/^\s*```/.test(lines[i])) buf.push(lines[i++]);
+          i++;
+          out.push(`<pre class="md-code"><span class="md-lang">${escapeHtml(m[1] || "code")}</span><code>${escapeHtml(buf.join("\n"))}</code></pre>`);
+        } else if ((m = line.match(/^(#{1,6})\s+(.*)$/))) {
+          const lvl = Math.min(m[1].length + 2, 6);
+          out.push(`<h${lvl} class="md-h">${mdInline(m[2])}</h${lvl}>`); i++;
+        } else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { out.push("<hr>"); i++; }
+        else if (line.includes("|") && isTableSep(lines[i + 1])) { // table
+          const head = cells(line); i += 2;
+          const rows = [];
+          while (i < lines.length && lines[i].includes("|") && lines[i].trim()) rows.push(cells(lines[i++]));
+          out.push(`<div class="md-table-wrap"><table><thead><tr>${head.map(c => `<th>${mdInline(c)}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr>${head.map((_, k) => `<td>${mdInline(r[k] || "")}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`);
+        } else if (/^\s*>\s?/.test(line)) {
+          const buf = [];
+          while (i < lines.length && /^\s*>\s?/.test(lines[i])) buf.push(lines[i++].replace(/^\s*>\s?/, ""));
+          out.push(`<blockquote>${buf.map(mdInline).join("<br>")}</blockquote>`);
+        } else if (/^\s*([-*+•]|\d+[.)])\s+/.test(line)) { // lists
+          const ordered = /^\s*\d+[.)]\s+/.test(line), tag = ordered ? "ol" : "ul", items = [];
+          while (i < lines.length && /^\s*([-*+•]|\d+[.)])\s+/.test(lines[i])) items.push(lines[i++].replace(/^\s*([-*+•]|\d+[.)])\s+/, ""));
+          out.push(`<${tag}>${items.map(t => `<li>${mdInline(t)}</li>`).join("")}</${tag}>`);
+        } else { // paragraph
+          const buf = [];
+          while (i < lines.length && lines[i].trim() && !/^\s*(```|#{1,6}\s|>|([-*+•]|\d+[.)])\s)/.test(lines[i]) && !(lines[i].includes("|") && isTableSep(lines[i + 1]))) buf.push(lines[i++]);
+          out.push(`<p>${buf.map(mdInline).join("<br>")}</p>`);
+        }
+      }
+      return out.join("");
+    }
+
+    function renderMessageContent(container, text, role) {
+      if (role === "user") {
+        String(text || "").split(/\n{2,}/).forEach(paragraph => {
+          if (!paragraph.trim()) return;
+          const p = document.createElement("p");
+          p.textContent = paragraph;
+          container.appendChild(p);
+        });
+        return;
+      }
+      container.classList.add("md");
+      container.innerHTML = mdToHtml(text);
+      container.querySelectorAll("pre.md-code").forEach(pre => {
+        const btn = document.createElement("button");
+        btn.type = "button"; btn.className = "md-copy"; btn.textContent = "Copy";
+        btn.addEventListener("click", () => {
+          const done = () => { btn.textContent = "Copied ✓"; setTimeout(() => btn.textContent = "Copy", 1400); };
+          try { navigator.clipboard.writeText(pre.querySelector("code").textContent).then(done); } catch (e) {}
+        });
+        pre.appendChild(btn);
       });
     }
 
@@ -2341,7 +2433,7 @@
       outer.className = `message ${message.role}-message`;
       const content = document.createElement("div");
       content.className = "message-content";
-      renderMessageContent(content, message.content);
+      renderMessageContent(content, message.content, message.role);
       const meta = document.createElement("div");
       meta.className = "message-meta";
       meta.appendChild(Object.assign(document.createElement("span"), {
