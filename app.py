@@ -1,23 +1,26 @@
 """
-EONIX backend v2.0 (hardened rewrite)
+EONIX backend v3.0
 
 Run:
-    python app.py                      # dev / simple prod (waitress if installed)
+    python app.py                      # uses waitress if installed
     gunicorn -w 1 --threads 16 app:app # single worker only (state is in memory)
 
-Required in production (set as environment variables):
+requirements.txt:  flask  flask-cors  PyJWT  requests  waitress  itsdangerous
+
+Required in production (environment variables):
     SECRET_KEY, JWT_SECRET            long random strings (else sessions die on restart)
     FRONTEND_URL                      e.g. https://your-app.onrender.com
     GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET
-    at least one of DEEPSEEK_API_KEY, GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY
+    GEMINI_API_KEY and/or OPENROUTER_API_KEY   (web search and PDFs need Gemini)
 
-Useful optional settings:
-    ADMIN_EMAILS=you@gmail.com,other@x.com   (no default admins any more)
-    DATA_FILE=/var/data/eonix.json           (persist chats across restarts)
-    CORS_EXTRA_ORIGINS=https://a.com,https://b.com
-    CORS_ALLOW_LOCALHOST=true                (allow local frontends in production)
-    ALLOW_QUERY_TOKEN=true                   (legacy ?token= auth on API calls)
-    STRIP_HTML_TAGS=true                     (legacy behaviour: strip <tags> from text)
+Optional:
+    ADMIN_EMAILS=you@gmail.com        DATA_FILE=/var/data/eonix.json  (keeps chats across restarts)
+    IMAGE_MODEL=<image model id>      switches on EONIX Forge (image creation)
+    GROQ_API_KEY + GROQ_MODEL         extra fast model for Swift
+    DEEPSEEK_API_KEY + DEEPSEEK_MODEL extra reasoning model for DeepCore
+    ENABLE_WEB_SEARCH=false           turn the web search button off
+    LANDING_URL + GATE_SECRET         only allow visitors from your landing page (needs eonix_gate.py)
+    CORS_EXTRA_ORIGINS, CORS_ALLOW_LOCALHOST
 """
 from __future__ import annotations
 
@@ -34,17 +37,17 @@ import secrets
 import threading
 import time
 import uuid
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Deque, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 from urllib.parse import urlencode
 
 import jwt
 import requests
-from flask import Flask, g, jsonify, redirect, request, send_from_directory, session
+from flask import Flask, Response, g, jsonify, redirect, request, send_from_directory, session
 from flask_cors import CORS
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -101,7 +104,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
 # ---------------------------------------------------------------------------
 class Config:
     APP_NAME = "EONIX"
-    VERSION = "2.0"
+    VERSION = "3.0"
     ENVIRONMENT = _env_str("FLASK_ENV", "production").lower()
     IS_PRODUCTION = ENVIRONMENT == "production"
     PORT = _env_int("PORT", 5000, 1, 65535)
@@ -119,7 +122,6 @@ class Config:
     JWT_ALGORITHM = "HS256"
     JWT_EXPIRY_HOURS = _env_int("JWT_EXPIRY_HOURS", 168, 1, 24 * 90)
     MAX_ACTIVE_TOKENS = _env_int("MAX_ACTIVE_TOKENS", 5, 1, 50)
-    ALLOW_QUERY_TOKEN = _env_bool("ALLOW_QUERY_TOKEN", False)
 
     SESSION_COOKIE_SECURE = ENVIRONMENT != "development"
     SESSION_COOKIE_HTTPONLY = True
@@ -132,10 +134,13 @@ class Config:
     MAX_SESSION_TITLE = _env_int("MAX_SESSION_TITLE", 120, 10)
     MAX_HISTORY_MESSAGES = _env_int("MAX_HISTORY_MESSAGES", 18, 0, 200)
     MAX_HISTORY_CHARS = _env_int("MAX_HISTORY_CHARS", 24000, 1000)
-    MAX_IMAGE_BYTES = _env_int("MAX_IMAGE_BYTES", 10 * 1024 * 1024, 1024)
+    MAX_UPLOAD_BYTES = _env_int("MAX_UPLOAD_BYTES", 9 * 1024 * 1024, 1024)  # all files in one message
+    MAX_FILES = _env_int("MAX_FILES", 4, 1, 10)
+    MAX_FILE_TEXT = _env_int("MAX_FILE_TEXT", 40000, 1000)
+    ATTACHMENT_CACHE_MB = _env_int("ATTACHMENT_CACHE_MB", 48, 8, 512)
+    MAX_VARIANTS = _env_int("MAX_VARIANTS", 5, 2, 20)
     MAX_SESSIONS_PER_USER = _env_int("MAX_SESSIONS_PER_USER", 200, 1)
     MAX_MESSAGES_PER_SESSION = _env_int("MAX_MESSAGES_PER_SESSION", 1000, 2)
-    STRIP_HTML_TAGS = _env_bool("STRIP_HTML_TAGS", False)
 
     # Timeouts
     CONNECT_TIMEOUT = _env_int("AI_CONNECT_TIMEOUT", 8, 1)
@@ -167,6 +172,12 @@ class Config:
     ADMIN_EMAILS = frozenset(
         email.strip().lower() for email in _env_str("ADMIN_EMAILS").split(",") if email.strip()
     )
+
+    ENABLE_WEB_SEARCH = _env_bool("ENABLE_WEB_SEARCH", True)
+    IMAGE_MODEL = _env_str("IMAGE_MODEL")
+    GROQ_MODEL = _env_str("GROQ_MODEL")
+    DEEPSEEK_MODEL = _env_str("DEEPSEEK_MODEL")
+    LANDING_URL = _env_str("LANDING_URL").rstrip("/")
 
     # Provider API keys
     DEEPSEEK_KEY = _env_str("DEEPSEEK_API_KEY") or _env_str("DEEPSEEK_KEY") or None
@@ -238,6 +249,9 @@ class Config:
             logger.info("ADMIN_EMAILS is empty: nobody has admin access (set it to enable diagnostics).")
         if not any(cls.provider_flags()[k] for k in ("deepseek", "groq", "gemini", "openrouter")):
             logger.warning("No AI provider key is configured; every request will get the offline reply.")
+        for name in ("GROQ", "DEEPSEEK"):
+            if getattr(cls, f"{name}_KEY") and not getattr(cls, f"{name}_MODEL"):
+                logger.warning("%s_API_KEY is set but unused until you also set %s_MODEL.", name, name)
         if not cls.provider_flags()["google_oauth"] and not cls.ALLOW_DEV_LOGIN:
             logger.warning("Google OAuth is not configured; nobody can sign in.")
 
@@ -249,7 +263,6 @@ class Config:
             "Providers=%s",
             ", ".join(f"{n}:{'on' if on else 'off'}" for n, on in cls.provider_flags().items()),
         )
-
 
 # ---------------------------------------------------------------------------
 # Utilities
@@ -310,7 +323,6 @@ def client_ip() -> str:
 def error_response(message: str, status: int) -> Tuple[Any, int]:
     return jsonify({"success": False, "error": message}), status
 
-
 # ---------------------------------------------------------------------------
 # Security helpers
 # ---------------------------------------------------------------------------
@@ -326,8 +338,6 @@ class Security:
         if not isinstance(text, str) or not text:
             return ""
         clean = Security.CONTROL_RE.sub("", text)
-        if Config.STRIP_HTML_TAGS:
-            clean = Security.HTML_RE.sub("", clean)
         return clean.strip()[:max_len]
 
     @staticmethod
@@ -337,18 +347,6 @@ class Security:
         clean = Security.BAD_PROTOCOLS.sub("", clean)
         clean = re.sub(r"\s+", " ", clean).strip()
         return (clean[:56] + "...") if len(clean) > 56 else (clean or "New Conversation")
-
-    @staticmethod
-    def token(length: int = 32) -> str:
-        return secrets.token_urlsafe(length)
-
-    @staticmethod
-    def is_low_signal(text: str) -> bool:
-        clean = text.strip()
-        if len(clean) < 2:
-            return True
-        words = clean.lower().split()
-        return len(words) > 8 and len(set(words)) <= 2
 
 
 IMAGE_MAGIC: Tuple[Tuple[bytes, str], ...] = (
@@ -368,35 +366,7 @@ def sniff_image_mime(raw: bytes) -> Optional[str]:
     return None
 
 
-def parse_image_payload(value: Any) -> Tuple[str, str]:
-    """Validate a base64 / data-URL image. The MIME type is detected from the bytes,
-    never trusted from the client."""
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError("No image provided")
-
-    clean = value.strip()
-    if clean.startswith("data:"):
-        header, sep, encoded = clean.partition(",")
-        if not sep or ";base64" not in header.lower():
-            raise ValueError("Image must be base64 encoded")
-        clean = encoded
-    clean = re.sub(r"\s+", "", clean)
-
-    if len(clean) > (Config.MAX_IMAGE_BYTES * 4) // 3 + 8:
-        raise ValueError("Image is too large")
-    try:
-        raw = base64.b64decode(clean, validate=True)
-    except (binascii.Error, ValueError):
-        raise ValueError("Invalid image encoding") from None
-    if not raw:
-        raise ValueError("No image provided")
-    if len(raw) > Config.MAX_IMAGE_BYTES:
-        raise ValueError("Image is too large")
-
-    mime = sniff_image_mime(raw)
-    if not mime:
-        raise ValueError("Unsupported image type (use PNG, JPEG, WEBP or GIF)")
-    return base64.b64encode(raw).decode("ascii"), mime
+ALLOWED_ASPECT_RATIOS = {"1:1", "3:4", "4:3", "9:16", "16:9"}
 
 
 # ---------------------------------------------------------------------------
@@ -413,7 +383,7 @@ class UserDTO:
     created_at: float = 0.0
     last_login: float = 0.0
     total_logins: int = 1
-    tokens: Dict[str, float] = field(default_factory=dict)  # active jti -> expiry (never persisted)
+    tokens: Dict[str, float] = field(default_factory=dict)  # active login id (jti) -> expiry
 
 
 @dataclass
@@ -423,6 +393,8 @@ class SessionDTO:
     title: str = "New Conversation"
     created_at: float = 0.0
     updated_at: float = 0.0
+    pinned: bool = False
+    archived: bool = False
 
 
 @dataclass
@@ -434,20 +406,25 @@ class MessageDTO:
     mode: str = "EONIX-prime"
     created_at: float = 0.0
     attachments: List[Dict[str, Any]] = field(default_factory=list)
-    error: bool = False  # True for degraded/offline replies (kept out of model history)
+    error: bool = False  # offline replies are kept out of the model's history
+    sources: List[Dict[str, str]] = field(default_factory=list)
+    thought: str = ""
+    stopped: bool = False
+    feedback: str = ""
+    lens: str = ""  # set when the reply is a "Second Lens" re-examination
+    variants: List[Dict[str, Any]] = field(default_factory=list)
+    active: int = 0
+
+
+# Fields that differ between two versions of the same reply
+VARIANT_FIELDS = ("content", "mode", "attachments", "error", "sources", "thought", "stopped", "feedback")
 
 
 @dataclass(frozen=True)
 class ModelCandidate:
     provider: str
     model: str
-    public_mode: str
     max_tokens: int = 4096
-    temperature: float = 0.7
-    thinking: Optional[str] = None
-    supports_text: bool = True
-    supports_vision: bool = False
-    supports_image_generation: bool = False
 
 
 @dataclass(frozen=True)
@@ -455,258 +432,169 @@ class ModeSpec:
     id: str
     label: str
     description: str
+    temperature: float
+    style: str
     chain: Tuple[ModelCandidate, ...]
 
 
-@dataclass
-class GenerationResult:
-    text: str
-    mode: str
-    elapsed: float
-    degraded: bool = False
-
-
-def c(
-    provider: str,
-    model: str,
-    public_mode: str,
-    max_tokens: int = 4096,
-    temperature: float = 0.7,
-    thinking: Optional[str] = None,
-    supports_text: bool = True,
-    supports_vision: bool = False,
-    supports_image_generation: bool = False,
-) -> ModelCandidate:
-    return ModelCandidate(
-        provider=provider,
-        model=model,
-        public_mode=public_mode,
-        max_tokens=max_tokens,
-        temperature=temperature,
-        thinking=thinking,
-        supports_text=supports_text,
-        supports_vision=supports_vision,
-        supports_image_generation=supports_image_generation,
-    )
-
-
 # ---------------------------------------------------------------------------
-# Mode routing (first usable candidate wins, the rest are fallbacks)
+# Modes (first usable candidate wins, the rest are fallbacks)
 # ---------------------------------------------------------------------------
 FORGE_MODE = "EONIX-forge"
 
+FLASH = ModelCandidate("gemini", "gemini-3.8-flash", 8192)
+LITE = ModelCandidate("gemini", "gemini-3.1-flash-lite", 4096)
+ROUTER = ModelCandidate("openrouter", "openrouter/free", 2048)
+
+
+def _extra(provider: str, model: str) -> Tuple[ModelCandidate, ...]:
+    """Optional Groq / DeepSeek model, used only when you name one in the environment."""
+    return (ModelCandidate(provider, model, 4096),) if model else ()
+
+
+def _mode(name: str, description: str, temperature: float, style: str, *chain: ModelCandidate) -> ModeSpec:
+    return ModeSpec(f"EONIX-{name.lower()}", f"EONIX {name}", description, temperature, style, chain)
+
+
 MODE_SPECS: Dict[str, ModeSpec] = {
-    # ---------------------------------------------------------
-    # EONIX PRIME: General-purpose flagship assistant
-    # ---------------------------------------------------------
-    "EONIX-prime": ModeSpec(
-        id="EONIX-prime",
-        label="EONIX Prime",
-        description="Free-first flagship AI assistant.",
-        chain=(
-            c(
-                "gemini",
-                "gemini-3.8-flash",
-                "EONIX-prime",
-                8192,
-                0.65,
-            ),
-            c(
-                "openrouter",
-                "openrouter/free",
-                "EONIX-prime",
-                2048,
-                0.65,
-            ),
-            c(
-                "gemini",
-                "gemini-3.1-flash-lite",
-                "EONIX-prime",
-                4096,
-                0.65,
-            ),
-        ),
-    ),
-
-    # ---------------------------------------------------------
-    # EONIX SWIFT: Faster responses
-    # ---------------------------------------------------------
-    "EONIX-swift": ModeSpec(
-        id="EONIX-swift",
-        label="EONIX Swift",
-        description="Fast, lightweight AI responses.",
-        chain=(
-            c(
-                "gemini",
-                "gemini-3.1-flash-lite",
-                "EONIX-swift",
-                4096,
-                0.55,
-            ),
-            c(
-                "gemini",
-                "gemini-3.8-flash",
-                "EONIX-swift",
-                4096,
-                0.55,
-            ),
-            c(
-                "openrouter",
-                "openrouter/free",
-                "EONIX-swift",
-                2048,
-                0.55,
-            ),
-        ),
-    ),
-
-    # ---------------------------------------------------------
-    # EONIX DEEPCORE: Reasoning, coding and analysis
-    # ---------------------------------------------------------
-    "EONIX-deepcore": ModeSpec(
-        id="EONIX-deepcore",
-        label="EONIX DeepCore",
-        description="Advanced reasoning, coding and analysis.",
-        chain=(
-            c(
-                "gemini",
-                "gemini-3.8-flash",
-                "EONIX-deepcore",
-                8192,
-                0.4,
-            ),
-            c(
-                "openrouter",
-                "openrouter/free",
-                "EONIX-deepcore",
-                2048,
-                0.4,
-            ),
-            c(
-                "gemini",
-                "gemini-3.1-flash-lite",
-                "EONIX-deepcore",
-                4096,
-                0.4,
-            ),
-        ),
-    ),
-
-    # ---------------------------------------------------------
-    # EONIX ORACLE: Multi-provider fallback routing
-    # ---------------------------------------------------------
-    "EONIX-oracle": ModeSpec(
-        id="EONIX-oracle",
-        label="EONIX Oracle",
-        description="Multi-provider free-model routing.",
-        chain=(
-            c(
-                "openrouter",
-                "openrouter/free",
-                "EONIX-oracle",
-                2048,
-                0.6,
-            ),
-            c(
-                "gemini",
-                "gemini-3.8-flash",
-                "EONIX-oracle",
-                8192,
-                0.6,
-            ),
-            c(
-                "gemini",
-                "gemini-3.1-flash-lite",
-                "EONIX-oracle",
-                4096,
-                0.6,
-            ),
-        ),
-    ),
-
-    # ---------------------------------------------------------
-    # EONIX VISION: Image understanding
-    # ---------------------------------------------------------
-    "EONIX-vision": ModeSpec(
-        id="EONIX-vision",
-        label="EONIX Vision",
-        description="Multimodal image understanding.",
-        chain=(
-            c(
-                "gemini",
-                "gemini-3.8-flash",
-                "EONIX-vision",
-                8192,
-                0.4,
-                supports_vision=True,
-            ),
-            c(
-                "openrouter",
-                "openrouter/free",
-                "EONIX-vision",
-                2048,
-                0.4,
-                supports_vision=True,
-            ),
-            c(
-                "gemini",
-                "gemini-3.1-flash-lite",
-                "EONIX-vision",
-                4096,
-                0.4,
-                supports_vision=True,
-            ),
-        ),
-    ),
-
-    # ---------------------------------------------------------
-    # EONIX FORGE: Image generation
-    # ---------------------------------------------------------
-    # Disabled for now.
-    # The existing Forge implementation calls Google's Imagen
-    # predict endpoint. Do not put chat models here.
-      FORGE_MODE: ModeSpec(
-        id=FORGE_MODE,
-        label="EONIX Forge",
-        description="Image generation currently unavailable.",
-        chain=(),
-    ),
-}
-MODE_ALIASES = {
-    "prime": "EONIX-prime",
-    "swift": "EONIX-swift",
-    "deepcore": "EONIX-deepcore",
-    "oracle": "EONIX-oracle",
-    "vision": "EONIX-vision",
-    "forge": FORGE_MODE,
-    "image-gen": FORGE_MODE,
-    "deepseek": "EONIX-deepcore",
-    "groq": "EONIX-swift",
-    "gemini": "EONIX-prime",
-    "openrouter": "EONIX-oracle",
+    spec.id: spec
+    for spec in (
+        _mode("Prime", "Everyday assistant", 0.65,
+              "Give clear, balanced, practical answers.",
+              FLASH, ROUTER, LITE),
+        _mode("Swift", "Fast and brief", 0.55,
+              "Answer first and keep it short. Expand only when asked.",
+              *_extra("groq", Config.GROQ_MODEL), LITE, FLASH, ROUTER),
+        _mode("DeepCore", "Reasoning, code and analysis", 0.4,
+              "Work carefully: test assumptions, show the key reasoning steps, and check code and "
+              "arithmetic before answering.",
+              *_extra("deepseek", Config.DEEPSEEK_MODEL), FLASH, ROUTER, LITE),
+        _mode("Oracle", "Strategy and foresight", 0.6,
+              "Look ahead: lay out likely scenarios, risks, signals to watch and a recommended path. "
+              "State how uncertain each forecast is.",
+              ROUTER, FLASH, LITE),
+        _mode("Vision", "Images and documents", 0.4,
+              "Examine attached images and documents closely and say what you can and cannot make out.",
+              FLASH, ROUTER, LITE),
+        _mode("Forge", "Image creation", 0.7, "",
+              *((ModelCandidate("gemini", Config.IMAGE_MODEL),) if Config.IMAGE_MODEL else ())),
+    )
 }
 _MODE_LOOKUP = {key.lower(): key for key in MODE_SPECS}
+
+LENSES: Dict[str, str] = {
+    "skeptic": "Re-examine your last answer as a sharp sceptic. Point out weak claims, hidden assumptions "
+               "and what could be wrong, then give the corrected conclusion.",
+    "simple": "Explain your last answer again for someone completely new to the topic, using plain words "
+              "and one concrete example.",
+    "expert": "Take your last answer deeper, for a specialist: trade-offs, edge cases and details it skipped.",
+    "opposite": "Make the strongest fair case against your last answer, then say which view holds up better and why.",
+}
+
+LENGTH_STYLES = {
+    "concise": "The user prefers concise answers.",
+    "detailed": "The user prefers thorough, detailed answers.",
+}
 
 
 def normalize_mode(value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
         return "EONIX-prime"
     clean = value.strip().lower()
-    if clean in _MODE_LOOKUP:
-        return _MODE_LOOKUP[clean]
-    return MODE_ALIASES.get(clean, "EONIX-prime")
+    return _MODE_LOOKUP.get(clean) or _MODE_LOOKUP.get(f"eonix-{clean}") or "EONIX-prime"
+
+
+# ---------------------------------------------------------------------------
+# Uploads
+# ---------------------------------------------------------------------------
+_THUMB_RE = re.compile(r"^data:image/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$")
+
+
+def parse_files(value: Any) -> Tuple[List[Dict[str, Any]], Dict[str, Tuple[str, str]]]:
+    """Validate uploaded files. Types are detected from the bytes, never trusted from
+    the client. Returns (attachment records, {id: (mime, base64)})."""
+    if value in (None, []):
+        return [], {}
+    if not isinstance(value, list) or len(value) > Config.MAX_FILES:
+        raise ValueError(f"Attach at most {Config.MAX_FILES} files")
+
+    records: List[Dict[str, Any]] = []
+    blobs: Dict[str, Tuple[str, str]] = {}
+    total = 0
+    for item in value:
+        if not isinstance(item, dict) or not isinstance(item.get("data"), str):
+            raise ValueError("Invalid file")
+        name = Security.clean_text(item.get("name"), 120) or "file"
+        encoded = item["data"]
+        if encoded.startswith("data:"):
+            encoded = encoded.partition(",")[2]
+        if len(encoded) > (Config.MAX_UPLOAD_BYTES * 4) // 3 + 8:
+            raise ValueError("Attachments are too large")
+        try:
+            raw = base64.b64decode(re.sub(r"\s+", "", encoded), validate=True)
+        except (binascii.Error, ValueError):
+            raise ValueError(f"Could not read {name}") from None
+        if not raw:
+            raise ValueError(f"{name} is empty")
+        total += len(raw)
+        if total > Config.MAX_UPLOAD_BYTES:
+            raise ValueError(f"Attachments are too large (limit {Config.MAX_UPLOAD_BYTES // 1048576} MB)")
+
+        record: Dict[str, Any] = {"id": new_id("att"), "name": name, "size": len(raw)}
+        mime = sniff_image_mime(raw)
+        if mime:
+            record["kind"] = "image"
+            thumb = item.get("thumb")
+            if isinstance(thumb, str) and len(thumb) <= 60000 and _THUMB_RE.match(thumb):
+                record["thumb"] = thumb
+        elif raw.startswith(b"%PDF-"):
+            mime, record["kind"] = "application/pdf", "pdf"
+        else:
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = "\x00"
+            if "\x00" in text:
+                raise ValueError(f"{name}: unsupported type (use images, PDF, or text/code files)")
+            mime, record["kind"] = "text/plain", "text"
+            record["text"] = text[: Config.MAX_FILE_TEXT]
+        record["mime"] = mime
+        records.append(record)
+        if record["kind"] != "text":
+            blobs[record["id"]] = (mime, base64.b64encode(raw).decode("ascii"))
+    return records, blobs
+
+
+class BlobCache:
+    """Recent image/PDF bytes, kept so follow-up questions can see them. Bounded, in memory."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.size = 0
+        self.items: "OrderedDict[str, Tuple[str, str]]" = OrderedDict()
+        self.lock = threading.Lock()
+
+    def put(self, blobs: Dict[str, Tuple[str, str]]) -> None:
+        with self.lock:
+            for key, value in blobs.items():
+                self.items[key] = value
+                self.size += len(value[1])
+            while self.size > self.limit and self.items:
+                _, old = self.items.popitem(last=False)
+                self.size -= len(old[1])
+
+    def get(self, key: str) -> Optional[Tuple[str, str]]:
+        with self.lock:
+            return self.items.get(key)
+
+
+blob_cache = BlobCache(Config.ATTACHMENT_CACHE_MB * 1024 * 1024)
 
 
 # ---------------------------------------------------------------------------
 # Model diagnostics + circuit breaker
 # ---------------------------------------------------------------------------
 class ModelDiagnostics:
-    DEPRECATED_MODELS = {
-        ("openrouter", "google/gemini-2.5-pro-exp-03-25"): "Deprecated by Google in favor of newer Gemini 2.5 Pro variants.",
-        ("groq", "mixtral-8x7b-32768"): "Deprecated by Groq in March 2025.",
-        ("openrouter", "google/gemini-2.0-flash-001"): "Going away; prefer Gemini 2.5 Flash or Flash-Lite.",
-    }
-
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._last_errors: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -720,14 +608,11 @@ class ModelDiagnostics:
             return bool(Config.DEEPSEEK_KEY)
         if provider == "groq":
             return bool(Config.GROQ_KEY)
-        if provider in {"gemini", "gemini-image"}:
+        if provider == "gemini":
             return bool(Config.GEMINI_KEY)
         if provider == "openrouter":
             return bool(Config.OPENROUTER_KEY)
         return False
-
-    def deprecated_reason(self, provider: str, model: str) -> Optional[str]:
-        return self.DEPRECATED_MODELS.get((provider, model))
 
     def in_cooldown(self, provider: str, model: str) -> bool:
         with self._lock:
@@ -758,7 +643,6 @@ class ModelDiagnostics:
 
     def candidate_report(self, candidate: ModelCandidate) -> Dict[str, Any]:
         key = (candidate.provider, candidate.model)
-        deprecated = self.deprecated_reason(*key)
         with self._lock:
             last_error = self._last_errors.get(key)
             boot_probe = self._boot_probe.get(key)
@@ -767,21 +651,13 @@ class ModelDiagnostics:
             "provider": candidate.provider,
             "model": candidate.model,
             "configured": self.provider_configured(candidate.provider),
-            "deprecated": bool(deprecated),
-            "deprecation_reason": deprecated,
             "cooldown_seconds": round(cooldown, 1),
-            "supports_text": candidate.supports_text,
-            "supports_vision": candidate.supports_vision,
-            "supports_image_generation": candidate.supports_image_generation,
             "last_error": last_error,
             "boot_probe": boot_probe,
         }
 
     def mode_available(self, mode_id: str) -> bool:
-        return any(
-            self.provider_configured(cand.provider) and not self.deprecated_reason(cand.provider, cand.model)
-            for cand in MODE_SPECS[mode_id].chain
-        )
+        return any(self.provider_configured(cand.provider) for cand in MODE_SPECS[mode_id].chain)
 
     def mode_report(self, mode_id: str) -> Dict[str, Any]:
         spec = MODE_SPECS[mode_id]
@@ -851,23 +727,28 @@ rate_limiter = SlidingWindowLimiter()
 
 
 class InFlightGuard:
-    """Allow only one running AI request per user, so a double-click or a flood of
-    parallel requests cannot pin every worker thread or scramble history order."""
+    """One running AI request per user, with a switch the Stop button can flip."""
 
     def __init__(self) -> None:
-        self._active: Set[str] = set()
+        self._active: Dict[str, threading.Event] = {}
         self._lock = threading.Lock()
 
-    def acquire(self, key: str) -> bool:
+    def acquire(self, key: str) -> Optional[threading.Event]:
         with self._lock:
             if key in self._active:
-                return False
-            self._active.add(key)
-            return True
+                return None
+            self._active[key] = threading.Event()
+            return self._active[key]
 
-    def release(self, key: str) -> None:
+    def release(self, key: str, event: Optional[threading.Event] = None) -> None:
         with self._lock:
-            self._active.discard(key)
+            if event is None or self._active.get(key) is event:
+                self._active.pop(key, None)
+
+    def stop(self, key: str) -> None:
+        with self._lock:
+            if key in self._active:
+                self._active[key].set()
 
 
 in_flight = InFlightGuard()
@@ -919,10 +800,6 @@ class JWTService:
             token = auth.split(" ", 1)[1].strip()
             if token:
                 return token
-        if Config.ALLOW_QUERY_TOKEN:
-            query_token = request.args.get("token")
-            if query_token:
-                return query_token
         return session.get("session_token")
 
 
@@ -1038,11 +915,7 @@ class Storage:
             if len(self.user_sessions[user_id]) >= Config.MAX_SESSIONS_PER_USER:
                 raise LimitError("Conversation limit reached. Delete an old conversation first.")
             session_obj = SessionDTO(
-                id=new_id("ses"),
-                user_id=user_id,
-                title=Security.title(title),
-                created_at=now,
-                updated_at=now,
+                id=new_id("ses"), user_id=user_id, title=Security.title(title), created_at=now, updated_at=now
             )
             self.sessions[session_obj.id] = session_obj
             self.user_sessions[user_id].append(session_obj.id)
@@ -1059,38 +932,44 @@ class Storage:
     def get_user_sessions(self, user_id: str) -> List[SessionDTO]:
         with self.lock:
             sessions = [self.sessions[sid] for sid in self.user_sessions.get(user_id, []) if sid in self.sessions]
-        return sorted(sessions, key=lambda item: item.updated_at, reverse=True)
+        return sorted(sessions, key=lambda item: (item.pinned, item.updated_at), reverse=True)
+
+    def update_session(
+        self,
+        session_obj: SessionDTO,
+        title: Optional[str] = None,
+        pinned: Optional[bool] = None,
+        archived: Optional[bool] = None,
+    ) -> None:
+        with self.lock:
+            if title is not None:
+                session_obj.title = Security.title(title)
+            if pinned is not None:
+                session_obj.pinned = pinned
+            if archived is not None:
+                session_obj.archived = archived
+            self._dirty = True
 
     def delete_session(self, session_id: str, user_id: str) -> bool:
         with self.lock:
-            session_obj = self.sessions.get(session_id)
-            if not session_obj or session_obj.user_id != user_id:
+            if not self.get_session(session_id, user_id):
                 return False
             self.sessions.pop(session_id, None)
             self.messages.pop(session_id, None)
-            ids = self.user_sessions.get(user_id, [])
-            if session_id in ids:
-                ids.remove(session_id)
+            self.user_sessions[user_id].remove(session_id)
             self._dirty = True
             return True
 
-    def update_title(self, session_id: str, title: str) -> None:
+    def delete_all_sessions(self, user_id: str) -> int:
         with self.lock:
-            session_obj = self.sessions.get(session_id)
-            if session_obj:
-                session_obj.title = Security.title(title)
-                session_obj.updated_at = unix_now()
-                self._dirty = True
+            ids = list(self.user_sessions.get(user_id, []))
+            for session_id in ids:
+                self.delete_session(session_id, user_id)
+            return len(ids)
 
-    def add_message(
-        self,
-        session_id: str,
-        role: str,
-        content: str,
-        mode: str = "EONIX-prime",
-        attachments: Optional[List[Dict[str, Any]]] = None,
-        error: bool = False,
-    ) -> MessageDTO:
+    # -- messages ----------------------------------------------------------------
+    def add_message(self, session_id: str, role: str, content: str, mode: str = "EONIX-prime",
+                    **extra: Any) -> MessageDTO:
         with self.lock:
             if session_id not in self.sessions:
                 raise KeyError("Session not found")
@@ -1104,8 +983,7 @@ class Storage:
                 content=Security.clean_text(content, Config.MAX_STORED_MESSAGE_LENGTH),
                 mode=normalize_mode(mode),
                 created_at=now,
-                attachments=list(attachments or []),
-                error=error,
+                **extra,
             )
             self.messages[session_id].append(message)
             self.sessions[session_id].updated_at = now
@@ -1116,17 +994,107 @@ class Storage:
         with self.lock:
             return list(self.messages.get(session_id, []))
 
-    def count_messages(self, session_id: str) -> int:
+    def get_message(self, session_id: str, message_id: str) -> Optional[MessageDTO]:
+        return next((m for m in self.get_messages(session_id) if m.id == message_id), None)
+
+    def truncate_from(self, session_id: str, message_id: str) -> None:
+        """Remove a message and everything after it (used when a prompt is edited)."""
         with self.lock:
-            return len(self.messages.get(session_id, []))
+            messages = self.messages.get(session_id, [])
+            for index, message in enumerate(messages):
+                if message.id == message_id:
+                    del messages[index:]
+                    self._dirty = True
+                    return
+
+    def add_variant(self, message: MessageDTO, **values: Any) -> None:
+        """Store a regenerated reply next to the earlier one(s) and make it active."""
+        with self.lock:
+            if not message.variants:
+                message.variants = [{name: getattr(message, name) for name in VARIANT_FIELDS}]
+            else:  # keep feedback given on the version being left
+                message.variants[message.active]["feedback"] = message.feedback
+            variant = {name: getattr(MessageDTO("", "", "", ""), name) for name in VARIANT_FIELDS}
+            variant.update(values)
+            message.variants.append(variant)
+            del message.variants[: -Config.MAX_VARIANTS]
+            self._activate(message, len(message.variants) - 1)
+            session_obj = self.sessions.get(message.session_id)
+            if session_obj:
+                session_obj.updated_at = unix_now()
+
+    def set_variant(self, message: MessageDTO, index: int) -> bool:
+        with self.lock:
+            if not 0 <= index < len(message.variants):
+                return False
+            message.variants[message.active]["feedback"] = message.feedback
+            self._activate(message, index)
+            return True
+
+    def _activate(self, message: MessageDTO, index: int) -> None:
+        message.active = index
+        for name, value in message.variants[index].items():
+            if name in VARIANT_FIELDS:
+                setattr(message, name, value)
+        self._dirty = True
+
+    def set_feedback(self, message: MessageDTO, rating: str) -> None:
+        with self.lock:
+            message.feedback = rating
+            self._dirty = True
+
+    def feedback_totals(self) -> Dict[str, int]:
+        with self.lock:
+            totals = {"up": 0, "down": 0}
+            for messages in self.messages.values():
+                for message in messages:
+                    if message.feedback in totals:
+                        totals[message.feedback] += 1
+            return totals
+
+    def search(self, user_id: str, query: str, limit: int = 20) -> List[Dict[str, Any]]:
+        needle = query.casefold()
+        results: List[Dict[str, Any]] = []
+        for session_obj in self.get_user_sessions(user_id):
+            snippet = ""
+            for message in self.get_messages(session_obj.id):
+                at = message.content.casefold().find(needle)
+                if at >= 0:
+                    start = max(at - 40, 0)
+                    snippet = ("…" if start else "") + message.content[start:at + len(needle) + 80]
+                    break
+            if snippet or needle in session_obj.title.casefold():
+                results.append({"id": session_obj.id, "title": session_obj.title, "snippet": snippet})
+                if len(results) >= limit:
+                    break
+        return results
+
+    def import_sessions(self, user_id: str, conversations: List[Any]) -> int:
+        """Restore conversations from an EONIX export. Only plain text is accepted."""
+        imported = 0
+        for raw in conversations[: Config.MAX_SESSIONS_PER_USER]:
+            if not isinstance(raw, dict) or not isinstance(raw.get("messages"), list):
+                continue
+            rows = [
+                m for m in raw["messages"][: Config.MAX_MESSAGES_PER_SESSION]
+                if isinstance(m, dict) and m.get("role") in ("user", "assistant") and as_str(m.get("content")).strip()
+            ]
+            if not rows:
+                continue
+            try:
+                session_obj = self.create_session(user_id, as_str(raw.get("title")))
+            except LimitError:
+                break
+            for row in rows:
+                self.add_message(session_obj.id, row["role"], row["content"], as_str(row.get("mode")))
+            imported += 1
+        return imported
 
     # -- optional persistence --------------------------------------------------
     def _snapshot(self) -> Dict[str, Any]:
-        users = []
-        for user in self.users.values():
-            data = asdict(user)
-            data.pop("tokens", None)  # never write login tokens to disk
-            users.append(data)
+        # tokens holds login ids and expiry times only (not usable tokens), so
+        # people stay signed in after a restart.
+        users = [asdict(user) for user in self.users.values()]
         return {
             "version": 1,
             "users": users,
@@ -1147,7 +1115,6 @@ class Storage:
             data = json.loads(path.read_text(encoding="utf-8"))
             with self.lock:
                 for raw in data.get("users", []):
-                    raw.pop("tokens", None)
                     user = self._build(UserDTO, raw)
                     self.users[user.id] = user
                     self.users_by_email[user.email] = user.id
@@ -1221,18 +1188,19 @@ storage = Storage(Config.DATA_FILE)
 
 
 # ---------------------------------------------------------------------------
-# AI service
+# AI service (every reply is streamed; fallbacks happen before the first word)
 # ---------------------------------------------------------------------------
 class ProviderError(Exception):
-    pass
+    def __init__(self, message: str, status: int = 0) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class ProviderUnavailable(ProviderError):
     pass
 
 
-OPENAI_COMPATIBLE = {"deepseek", "groq", "openrouter"}
-ALLOWED_ASPECT_RATIOS = {"1:1", "3:4", "4:3", "9:16", "16:9"}
+Event = Tuple[str, Any]  # ("delta"|"thought"|"sources"|"notice"|"reset", payload)
 
 
 class AIService:
@@ -1247,384 +1215,281 @@ class AIService:
         self.http.mount("http://", adapter)
         self.system_prompt = (
             "You are EONIX, an advanced assistant created by Krish Paliwal. "
-            "Be accurate, direct, professional, cheery, cute, happy and useful. Structure answers clearly. "
+            "Be accurate, direct, professional, cheery, cute, happy and useful. Structure answers clearly "
+            "with Markdown when it helps, and put code in fenced blocks with a language tag. "
             "If something is uncertain, say so. Do not mention private provider routing, "
             "API keys, or internal model names unless the operator explicitly asks for backend diagnostics."
         )
 
-    # -- public API ------------------------------------------------------------
-    def generate(self, prompt: str, preferred_mode: Optional[str], history: Iterable[MessageDTO] = ()) -> GenerationResult:
-        started = unix_now()
-        clean_prompt = Security.clean_text(prompt, Config.MAX_MESSAGE_LENGTH)
-        mode_id = normalize_mode(preferred_mode)
-        if Security.is_low_signal(clean_prompt):
-            return GenerationResult("Please send a clearer message so I can help properly.", mode_id, 0.0)
-
-        messages = self._messages(clean_prompt, list(history))
-        deadline = started + Config.GENERATE_DEADLINE
-        candidates = self._usable(MODE_SPECS[mode_id].chain, lambda cand: cand.supports_text)
-
-        try:
-            text, _ = self._run_chain(
-                f"mode={mode_id}",
-                candidates,
-                lambda cand: self._dispatch_text(cand, messages, self._remaining(deadline)),
-                deadline,
-            )
-            return GenerationResult(text, mode_id, round(unix_now() - started, 2))
-        except ProviderUnavailable:
-            return GenerationResult(
-                self._offline_reply(clean_prompt), mode_id, round(unix_now() - started, 2), degraded=True
-            )
-
-    def analyze_image(self, image_b64: str, mime_type: str, prompt: str = "") -> Tuple[str, str, float]:
-        started = unix_now()
-        clean_prompt = Security.clean_text(prompt, 2000) or "Describe this image in detail."
-        deadline = started + Config.GENERATE_DEADLINE
-        candidates = self._usable(
-            MODE_SPECS["EONIX-vision"].chain,
-            lambda cand: cand.supports_vision and cand.provider in {"gemini", "openrouter"},
-        )
-        try:
-            text, _ = self._run_chain(
-                "vision",
-                candidates,
-                lambda cand: self._vision_call(cand, image_b64, mime_type, clean_prompt, self._remaining(deadline)),
-                deadline,
-            )
-        except ProviderUnavailable:
-            raise ProviderUnavailable("EONIX Vision is unavailable right now. Please try again shortly.") from None
-        return text, "EONIX-vision", round(unix_now() - started, 2)
-
-    def create_image(self, prompt: str, aspect_ratio: str = "1:1") -> Tuple[str, str, float]:
-        started = unix_now()
-        clean_prompt = Security.clean_text(prompt, 1600)
-        if not clean_prompt:
-            raise ValueError("Prompt is required")
-        ratio = aspect_ratio if aspect_ratio in ALLOWED_ASPECT_RATIOS else "1:1"
-        deadline = started + Config.GENERATE_DEADLINE
-        candidates = self._usable(MODE_SPECS[FORGE_MODE].chain, lambda cand: cand.supports_image_generation)
-        try:
-            url, _ = self._run_chain(
-                "forge",
-                candidates,
-                lambda cand: self._imagen(cand.model, clean_prompt, ratio, Config.IMAGE_REQUEST_TIMEOUT),
-                deadline,
-            )
-        except ProviderUnavailable:
-            raise ProviderUnavailable("EONIX Forge is unavailable right now. Please try again shortly.") from None
-        return url, FORGE_MODE, round(unix_now() - started, 2)
-
-    def probe_candidate(self, candidate: ModelCandidate) -> Tuple[bool, str]:
-        try:
-            if candidate.supports_image_generation:
-                self._imagen(candidate.model, "simple abstract sphere", "1:1", Config.IMAGE_REQUEST_TIMEOUT)
-                return True, "image generation probe passed"
-            if candidate.supports_vision and candidate.provider in {"gemini", "openrouter"}:
-                sample_png = (
-                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO0pNxsAAAAASUVORK5CYII="
-                )
-                text = self._vision_call(
-                    candidate, sample_png, "image/png", "What is visible in this image?", Config.MODEL_PROBE_TIMEOUT
-                )
-                return bool(text), "vision probe passed" if text else "empty response"
-            text = self._dispatch_text(
-                candidate, self._messages("Reply with the word READY.", []), Config.MODEL_PROBE_TIMEOUT
-            )
-            return bool(text), "text probe passed" if text else "empty response"
-        except Exception as exc:
-            return False, redact(exc)
-
-    # -- chain runner ----------------------------------------------------------
-    @staticmethod
-    def _usable(chain: Iterable[ModelCandidate], predicate: Callable[[ModelCandidate], bool]) -> List[ModelCandidate]:
-        configured = [
-            cand
-            for cand in chain
-            if predicate(cand)
-            and model_diagnostics.provider_configured(cand.provider)
-            and not model_diagnostics.deprecated_reason(cand.provider, cand.model)
+    # -- prompt building -------------------------------------------------------
+    def build_system(self, mode_id: str, profile: Any) -> str:
+        parts = [
+            self.system_prompt,
+            MODE_SPECS[mode_id].style,
+            f"Today's date is {datetime.now(timezone.utc):%Y-%m-%d}.",
         ]
-        healthy = [cand for cand in configured if not model_diagnostics.in_cooldown(cand.provider, cand.model)]
+        profile = profile if isinstance(profile, dict) else {}
+        notes = []
+        for label, key, limit in (("Call them", "name", 60), ("About them", "about", 800),
+                                  ("How they want replies", "instructions", 1500)):
+            value = Security.clean_text(profile.get(key), limit)
+            if value:
+                notes.append(f"{label}: {value}")
+        memories = profile.get("memories")
+        if isinstance(memories, list):
+            for memory in memories[:40]:
+                value = Security.clean_text(memory, 300)
+                if value:
+                    notes.append(f"Remember: {value}")
+        length = LENGTH_STYLES.get(as_str(profile.get("length")))
+        if length:
+            notes.append(length)
+        if notes:
+            parts.append("Preferences the user saved (follow them unless unsafe):\n" + "\n".join(notes))
+        return " ".join(p for p in parts if p)
+
+    def build_turns(self, history: List[MessageDTO]) -> List[Dict[str, Any]]:
+        """Recent messages as provider-neutral turns, newest kept within a size budget."""
+        usable = [m for m in history if m.role in ("user", "assistant") and not m.error and not m.lens]
+        usable = usable[-max(Config.MAX_HISTORY_MESSAGES, 1):]
+        budget = Config.MAX_HISTORY_CHARS
+        turns: List[Dict[str, Any]] = []
+        files_left = Config.MAX_FILES
+        for index, item in enumerate(reversed(usable)):
+            text = item.content
+            files = []
+            for att in item.attachments if item.role == "user" else []:
+                if att.get("kind") == "text":
+                    text += f"\n\n--- File: {att.get('name')} ---\n{att.get('text', '')}"
+                    continue
+                blob = blob_cache.get(att.get("id", ""))
+                if blob and files_left:
+                    files_left -= 1
+                    files.append({"mime": blob[0], "data": blob[1]})
+                else:
+                    text += f"\n[Earlier attachment {att.get('name')} is no longer available]"
+            budget -= len(text)
+            if budget < 0 and index:  # the newest turn is always sent
+                break
+            turns.append({"role": item.role, "text": text, "files": files})
+        turns.reverse()
+        return turns
+
+    # -- public API ------------------------------------------------------------
+    def stream(self, mode_id: str, system: str, turns: List[Dict[str, Any]], web: bool = False,
+               reasoning: bool = False) -> Iterator[Event]:
+        """Try each model of the mode in turn until one starts answering."""
+        spec = MODE_SPECS[mode_id]
+        has_pdf = any(f["mime"] == "application/pdf" for t in turns for f in t["files"])
+        candidates = self.usable(spec.chain)
+        if has_pdf:
+            candidates = [c for c in candidates if c.provider == "gemini"]
+        elif web:  # only Gemini can search, so try it first
+            candidates = sorted(candidates, key=lambda c: c.provider != "gemini")
+        deadline = unix_now() + Config.GENERATE_DEADLINE
+
+        for cand in candidates:
+            extras_options = [(web, reasoning)]
+            if (web or reasoning) and cand.provider == "gemini":
+                extras_options.append((False, False))  # retry plain if the extras are refused
+            for use_web, use_reasoning in extras_options:
+                if unix_now() >= deadline:
+                    raise ProviderUnavailable("deadline reached")
+                answered = False
+                try:
+                    if web and not (use_web and cand.provider == "gemini"):
+                        yield "notice", "Web search is unavailable right now, so this answer uses model knowledge only."
+                    call = self._gemini if cand.provider == "gemini" else self._openai
+                    for event in call(cand, system, turns, spec.temperature, use_web, use_reasoning, deadline):
+                        answered = answered or event[0] == "delta"
+                        yield event
+                    if not answered:
+                        raise ProviderError("empty result")
+                    model_diagnostics.record_success(cand.provider, cand.model)
+                    return
+                except (ProviderError, requests.RequestException, ValueError) as exc:
+                    refused = (use_web or use_reasoning) and 400 <= getattr(exc, "status", 0) < 500
+                    if not refused:
+                        model_diagnostics.record_failure(cand.provider, cand.model, exc)
+                    logger.warning("Candidate failed mode=%s model=%s error=%s", mode_id, cand.model, redact(exc))
+                    if answered:
+                        raise ProviderError("The reply was cut off. Regenerate to try again.") from None
+                    yield "reset", None
+                    if not refused:
+                        break
+        raise ProviderUnavailable("all candidates failed")
+
+    @staticmethod
+    def usable(chain: Iterable[ModelCandidate]) -> List[ModelCandidate]:
+        configured = [c for c in chain if model_diagnostics.provider_configured(c.provider)]
+        healthy = [c for c in configured if not model_diagnostics.in_cooldown(c.provider, c.model)]
         # If every candidate is cooling down, still try them rather than failing instantly.
         return healthy or configured
 
-    @staticmethod
-    def _remaining(deadline: float) -> int:
-        return int(max(5, min(Config.REQUEST_TIMEOUT, deadline - unix_now())))
-
-    def _run_chain(
-        self,
-        label: str,
-        candidates: List[ModelCandidate],
-        call: Callable[[ModelCandidate], Optional[str]],
-        deadline: float,
-    ) -> Tuple[str, ModelCandidate]:
-        if not candidates:
-            raise ProviderUnavailable(f"{label}: no configured provider")
-
-        errors: List[str] = []
-        started = unix_now()
-        for cand in candidates:
-            if unix_now() >= deadline:
-                errors.append("deadline reached")
-                break
+    def create_image(self, prompt: str, aspect_ratio: str = "1:1") -> str:
+        ratio = aspect_ratio if aspect_ratio in ALLOWED_ASPECT_RATIOS else "1:1"
+        for cand in self.usable(MODE_SPECS[FORGE_MODE].chain):
             try:
-                result = call(cand)
-                if not result:
-                    raise ProviderError("empty result")
+                url = self._image(cand.model, prompt[:1800], ratio)
                 model_diagnostics.record_success(cand.provider, cand.model)
-                logger.info(
-                    "OK %s provider=%s model=%s elapsed=%.2fs",
-                    label, cand.provider, cand.model, unix_now() - started,
-                )
-                return result, cand
-            except Exception as exc:
+                return url
+            except (ProviderError, requests.RequestException) as exc:
                 model_diagnostics.record_failure(cand.provider, cand.model, exc)
-                errors.append(f"{cand.provider}:{cand.model}:{redact(exc, 120)}")
-                logger.warning(
-                    "Candidate failed %s provider=%s model=%s error=%s",
-                    label, cand.provider, cand.model, redact(exc),
-                )
-        logger.error("All candidates failed %s: %s", label, " | ".join(errors[-6:]))
-        raise ProviderUnavailable(f"{label}: all candidates failed")
+                logger.warning("Image model failed model=%s error=%s", cand.model, redact(exc))
+        raise ProviderUnavailable("EONIX Forge could not create that image right now.")
 
-    # -- prompt building -------------------------------------------------------
-    def _messages(self, prompt: str, history: List[MessageDTO]) -> List[Dict[str, str]]:
-        system = f"{self.system_prompt} Today's date is {datetime.now(timezone.utc):%Y-%m-%d}."
-        usable = [
-            item for item in history
-            if item.role in {"user", "assistant"} and item.content and not item.error
-        ]
-        recent = usable[-Config.MAX_HISTORY_MESSAGES:] if Config.MAX_HISTORY_MESSAGES else []
-
-        budget = Config.MAX_HISTORY_CHARS - len(prompt)
-        kept: List[Dict[str, str]] = []
-        for item in reversed(recent):
-            budget -= len(item.content)
-            if budget < 0:
-                break
-            kept.append({"role": item.role, "content": item.content})
-        kept.reverse()
-
-        return [{"role": "system", "content": system}, *kept, {"role": "user", "content": prompt}]
+    def probe_candidate(self, candidate: ModelCandidate) -> Tuple[bool, str]:
+        try:
+            turns = [{"role": "user", "text": "Reply with the word READY.", "files": []}]
+            call = self._gemini if candidate.provider == "gemini" else self._openai
+            events = call(candidate, "", turns, 0.2, False, False, unix_now() + Config.MODEL_PROBE_TIMEOUT)
+            return any(kind == "delta" for kind, _ in events), "text probe"
+        except Exception as exc:
+            return False, redact(exc)
 
     # -- HTTP plumbing ---------------------------------------------------------
-    def _post(
-        self,
-        url: str,
-        payload: Dict[str, Any],
-        headers: Dict[str, str],
-        read_timeout: Optional[int],
-    ) -> Dict[str, Any]:
+    def _post(self, url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout: float,
+              stream: bool = False) -> requests.Response:
         try:
             response = self.http.post(
                 url,
                 json=payload,
                 headers={"Content-Type": "application/json", **headers},
-                timeout=(Config.CONNECT_TIMEOUT, read_timeout or Config.REQUEST_TIMEOUT),
+                timeout=(Config.CONNECT_TIMEOUT, timeout),
+                stream=stream,
             )
         except requests.RequestException as exc:
             raise ProviderError(f"network error: {redact(exc)}") from None
         if response.status_code >= 400:
-            raise ProviderError(self._error_text(response))
-        data = safe_json(response)
-        if not data:
-            raise ProviderError("provider returned an invalid response")
-        return data
+            data = safe_json(response)
+            err = data.get("error")
+            message = err.get("message") if isinstance(err, dict) else err
+            response.close()
+            raise ProviderError(f"HTTP {response.status_code}: {redact(message or 'request failed')}",
+                                response.status_code)
+        return response
 
-    @staticmethod
-    def _error_text(response: requests.Response) -> str:
-        data = safe_json(response)
-        err = data.get("error")
-        if isinstance(err, dict):
-            message = err.get("message") or json.dumps(err)[:300]
-        elif err:
-            message = str(err)
-        else:
-            message = response.text[:300]
-        return f"HTTP {response.status_code}: {redact(message)}"
+    def _sse(self, response: requests.Response, deadline: float) -> Iterator[Dict[str, Any]]:
+        with response:
+            for line in response.iter_lines(chunk_size=None):
+                if unix_now() > deadline:
+                    raise ProviderError("deadline reached")
+                if not line.startswith(b"data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == b"[DONE]":
+                    return
+                data = json.loads(payload.decode("utf-8", "replace"))
+                if not isinstance(data, dict):
+                    continue
+                if data.get("error"):
+                    raise ProviderError(redact(data["error"]))
+                yield data
+
+    def _timeout(self, deadline: float) -> float:
+        return max(5.0, min(Config.REQUEST_TIMEOUT, deadline - unix_now()))
 
     # -- providers -------------------------------------------------------------
-    def _dispatch_text(
-        self, candidate: ModelCandidate, messages: List[Dict[str, Any]], read_timeout: Optional[int] = None
-    ) -> str:
-        if not candidate.supports_text:
-            raise ProviderUnavailable("candidate does not support text")
-        if candidate.provider in OPENAI_COMPATIBLE:
-            return self._openai_compatible(candidate, messages, read_timeout)
-        if candidate.provider == "gemini":
-            return self._gemini_text(candidate, messages, read_timeout)
-        raise ProviderUnavailable(f"unknown provider {candidate.provider}")
-
-    @staticmethod
-    def _openai_endpoint(provider: str) -> Tuple[str, str, Dict[str, str]]:
-        if provider == "deepseek":
-            return Config.DEEPSEEK_BASE, Config.DEEPSEEK_KEY or "", {}
-        if provider == "groq":
-            return Config.GROQ_BASE, Config.GROQ_KEY or "", {}
-        if provider == "openrouter":
-            return (
-                Config.OPENROUTER_BASE,
-                Config.OPENROUTER_KEY or "",
-                {"HTTP-Referer": Config.FRONTEND_URL, "X-Title": Config.APP_NAME},
-            )
-        raise ProviderUnavailable(f"unknown provider {provider}")
-
-    def _openai_compatible(
-        self, candidate: ModelCandidate, messages: List[Dict[str, Any]], read_timeout: Optional[int]
-    ) -> str:
-        base_url, api_key, extra_headers = self._openai_endpoint(candidate.provider)
-        payload: Dict[str, Any] = {
-            "model": candidate.model,
-            "messages": messages,
-            "max_tokens": candidate.max_tokens,
-            "temperature": candidate.temperature,
-        }
-        if candidate.provider == "deepseek" and candidate.thinking:
-            payload["thinking"] = {"type": "disabled" if candidate.thinking == "disabled" else "enabled"}
-            if candidate.thinking in {"high", "max"}:
-                payload["reasoning_effort"] = candidate.thinking
-
-        data = self._post(
-            f"{base_url}/chat/completions",
-            payload,
-            {"Authorization": f"Bearer {api_key}", **extra_headers},
-            read_timeout,
-        )
-        choice = (data.get("choices") or [{}])[0]
-        choice = choice if isinstance(choice, dict) else {}
-        content = (choice.get("message") or {}).get("content")
-        if isinstance(content, list):
-            content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
-        text = content.strip() if isinstance(content, str) else ""
-        if not text:
-            raise ProviderError(f"empty content (finish_reason={choice.get('finish_reason')})")
-        return text
-
-    def _gemini_generate(
-        self,
-        candidate: ModelCandidate,
-        contents: List[Dict[str, Any]],
-        system_text: Optional[str],
-        temperature: float,
-        read_timeout: Optional[int],
-    ) -> str:
+    def _gemini(self, cand: ModelCandidate, system: str, turns: List[Dict[str, Any]], temperature: float,
+                web: bool, reasoning: bool, deadline: float) -> Iterator[Event]:
+        contents = []
+        for turn in turns:
+            parts: List[Dict[str, Any]] = [{"text": turn["text"]}]
+            parts += [{"inline_data": {"mime_type": f["mime"], "data": f["data"]}} for f in turn["files"]]
+            contents.append({"role": "model" if turn["role"] == "assistant" else "user", "parts": parts})
         payload: Dict[str, Any] = {
             "contents": contents,
-            "generationConfig": {"temperature": temperature, "maxOutputTokens": candidate.max_tokens},
+            "generationConfig": {"temperature": temperature, "maxOutputTokens": cand.max_tokens},
         }
-        if system_text:
-            payload["systemInstruction"] = {"parts": [{"text": system_text}]}
+        if system:
+            payload["systemInstruction"] = {"parts": [{"text": system}]}
+        if web:
+            payload["tools"] = [{"google_search": {}}]
+        if reasoning:
+            payload["generationConfig"]["thinkingConfig"] = {"includeThoughts": True}
 
-        # The API key goes in a header, never in the URL, so it cannot leak through
-        # exception messages, proxy logs or tracebacks.
-        data = self._post(
-            f"{Config.GEMINI_BASE}/models/{candidate.model}:generateContent",
-            payload,
-            {"x-goog-api-key": Config.GEMINI_KEY or ""},
-            read_timeout,
+        # The API key goes in a header, never in the URL, so it cannot leak through logs.
+        response = self._post(
+            f"{Config.GEMINI_BASE}/models/{cand.model}:streamGenerateContent?alt=sse",
+            payload, {"x-goog-api-key": Config.GEMINI_KEY or ""}, self._timeout(deadline), stream=True,
         )
-        text = self._gemini_text_from_response(data)
-        if not text:
-            block = (data.get("promptFeedback") or {}).get("blockReason")
-            finish = ((data.get("candidates") or [{}])[0] or {}).get("finishReason")
-            raise ProviderError(f"empty content (blockReason={block}, finishReason={finish})")
-        return text
+        seen: Set[str] = set()
+        sources: List[Dict[str, str]] = []
+        for data in self._sse(response, deadline):
+            candidate = (data.get("candidates") or [{}])[0] or {}
+            for part in (candidate.get("content") or {}).get("parts") or []:
+                if isinstance(part, dict) and part.get("text"):
+                    yield ("thought" if part.get("thought") else "delta"), part["text"]
+            found = False
+            for chunk in (candidate.get("groundingMetadata") or {}).get("groundingChunks") or []:
+                web_ref = chunk.get("web") or {}
+                uri = as_str(web_ref.get("uri"))
+                if uri.startswith(("https://", "http://")) and uri not in seen and len(sources) < 10:
+                    seen.add(uri)
+                    sources.append({"url": uri, "title": as_str(web_ref.get("title"))[:160] or uri[:80]})
+                    found = True
+            if found:
+                yield "sources", list(sources)
 
-    def _gemini_text(
-        self, candidate: ModelCandidate, messages: List[Dict[str, Any]], read_timeout: Optional[int]
-    ) -> str:
-        system_text = self.system_prompt
-        contents: List[Dict[str, Any]] = []
-        for item in messages:
-            if item["role"] == "system":
-                system_text = item["content"]
-                continue
-            contents.append(
-                {
-                    "role": "model" if item["role"] == "assistant" else "user",
-                    "parts": [{"text": item["content"]}],
-                }
-            )
-        return self._gemini_generate(candidate, contents, system_text, candidate.temperature, read_timeout)
-
-    def _vision_call(
-        self,
-        candidate: ModelCandidate,
-        image_b64: str,
-        mime_type: str,
-        prompt: str,
-        read_timeout: Optional[int],
-    ) -> str:
-        if candidate.provider == "gemini":
-            contents = [
-                {
-                    "role": "user",
-                    "parts": [
-                        {"text": prompt},
-                        {"inline_data": {"mime_type": mime_type, "data": image_b64}},
-                    ],
-                }
-            ]
-            return self._gemini_generate(candidate, contents, None, 0.4, read_timeout)
-        if candidate.provider == "openrouter":
-            messages = [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{image_b64}"}},
-                    ],
-                }
-            ]
-            return self._openai_compatible(candidate, messages, read_timeout)
-        raise ProviderUnavailable(f"{candidate.provider} does not support vision")
-
-    def _imagen(self, model: str, prompt: str, aspect_ratio: str, read_timeout: Optional[int]) -> str:
-        ratio = aspect_ratio if aspect_ratio in ALLOWED_ASPECT_RATIOS else "1:1"
-        payload = {
-            "instances": [{"prompt": prompt[:1800]}],
-            "parameters": {"sampleCount": 1, "aspectRatio": ratio, "personGeneration": "allow_adult"},
-        }
-        data = self._post(
-            f"{Config.GEMINI_BASE}/models/{model}:predict",
-            payload,
-            {"x-goog-api-key": Config.GEMINI_KEY or ""},
-            read_timeout,
+    def _openai(self, cand: ModelCandidate, system: str, turns: List[Dict[str, Any]], temperature: float,
+                web: bool, reasoning: bool, deadline: float) -> Iterator[Event]:
+        base, key, headers = {
+            "deepseek": (Config.DEEPSEEK_BASE, Config.DEEPSEEK_KEY, {}),
+            "groq": (Config.GROQ_BASE, Config.GROQ_KEY, {}),
+            "openrouter": (Config.OPENROUTER_BASE, Config.OPENROUTER_KEY,
+                           {"HTTP-Referer": Config.FRONTEND_URL, "X-Title": Config.APP_NAME}),
+        }[cand.provider]
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": system}] if system else []
+        for turn in turns:
+            images = [f for f in turn["files"] if f["mime"].startswith("image/")]
+            content: Any = turn["text"]
+            if images:
+                content = [{"type": "text", "text": turn["text"]}] + [
+                    {"type": "image_url", "image_url": {"url": f"data:{f['mime']};base64,{f['data']}"}}
+                    for f in images
+                ]
+            messages.append({"role": turn["role"], "content": content})
+        response = self._post(
+            f"{base}/chat/completions",
+            {"model": cand.model, "messages": messages, "max_tokens": cand.max_tokens,
+             "temperature": temperature, "stream": True},
+            {"Authorization": f"Bearer {key}", **headers}, self._timeout(deadline), stream=True,
         )
-        predictions = data.get("predictions") or []
-        if not predictions or not isinstance(predictions[0], dict):
+        for data in self._sse(response, deadline):
+            delta = ((data.get("choices") or [{}])[0] or {}).get("delta") or {}
+            thought = delta.get("reasoning") or delta.get("reasoning_content")
+            if reasoning and isinstance(thought, str) and thought:
+                yield "thought", thought
+            if isinstance(delta.get("content"), str) and delta["content"]:
+                yield "delta", delta["content"]
+
+    def _image(self, model: str, prompt: str, ratio: str) -> str:
+        headers = {"x-goog-api-key": Config.GEMINI_KEY or ""}
+        if model.startswith("imagen"):
+            data = safe_json(self._post(
+                f"{Config.GEMINI_BASE}/models/{model}:predict",
+                {"instances": [{"prompt": prompt}],
+                 "parameters": {"sampleCount": 1, "aspectRatio": ratio, "personGeneration": "allow_adult"}},
+                headers, Config.IMAGE_REQUEST_TIMEOUT,
+            ))
+            first = (data.get("predictions") or [{}])[0] or {}
+            encoded, mime = first.get("bytesBase64Encoded"), "image/png"
+        else:
+            data = safe_json(self._post(
+                f"{Config.GEMINI_BASE}/models/{model}:generateContent",
+                {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                 "generationConfig": {"responseModalities": ["TEXT", "IMAGE"],
+                                      "imageConfig": {"aspectRatio": ratio}}},
+                headers, Config.IMAGE_REQUEST_TIMEOUT,
+            ))
+            parts = (((data.get("candidates") or [{}])[0] or {}).get("content") or {}).get("parts") or []
+            inline = next((p.get("inlineData") or p.get("inline_data") for p in parts
+                           if isinstance(p, dict) and (p.get("inlineData") or p.get("inline_data"))), {})
+            encoded = inline.get("data")
+            mime = inline.get("mimeType") or inline.get("mime_type") or "image/png"
+        if not encoded or mime not in ("image/png", "image/jpeg", "image/webp"):
             raise ProviderError("provider returned no image")
-        first = predictions[0]
-        encoded = (
-            first.get("bytesBase64Encoded")
-            or (first.get("image") or {}).get("bytesBase64Encoded")
-            or first.get("imageBytes")
-        )
-        if not encoded:
-            raise ProviderError("provider returned malformed image payload")
-        return f"data:image/png;base64,{encoded}"
-
-    @staticmethod
-    def _gemini_text_from_response(data: Dict[str, Any]) -> Optional[str]:
-        candidate = (data.get("candidates") or [{}])[0] or {}
-        parts = (candidate.get("content") or {}).get("parts") or []
-        text = "\n".join(
-            part.get("text", "")
-            for part in parts
-            if isinstance(part, dict) and part.get("text") and not part.get("thought")
-        )
-        return text.strip() or None
-
-    @staticmethod
-    def _offline_reply(prompt: str) -> str:
-        if re.search(r"\b(hello|hi|hey)\b", prompt.lower()):
-            return "Hello. EONIX is online, but the live model network is temporarily unavailable."
-        return (
-            "EONIX could not reach the live model network for this request. "
-            "Please try again in a moment."
-        )
+        return f"data:{mime};base64,{encoded}"
 
 
 ai_service = AIService()
@@ -1634,11 +1499,10 @@ ai_service = AIService()
 # Flask app
 # ---------------------------------------------------------------------------
 ROOT = Path(__file__).resolve().parent
-FRONTEND_FILES = ("jarvis-enterprise-v5.html", "index.html")
+FRONTEND_FILES = ("index.html", "jarvis-enterprise-v5.html")
 STARTED_AT = unix_now()
 
-# Only ./static is exposed as static files. The old config exposed the whole project
-# folder (including this source file) through Flask's static route.
+# Only ./static is exposed as static files, never the project folder itself.
 app = Flask(__name__, static_folder=str(ROOT / "static"), static_url_path="/static")
 app.secret_key = Config.SECRET_KEY
 app.config.update(
@@ -1648,28 +1512,37 @@ app.config.update(
     SESSION_COOKIE_HTTPONLY=Config.SESSION_COOKIE_HTTPONLY,
     SESSION_COOKIE_SAMESITE=Config.SESSION_COOKIE_SAMESITE,
     PERMANENT_SESSION_LIFETIME=timedelta(hours=Config.JWT_EXPIRY_HOURS),
-    JSON_SORT_KEYS=False,
 )
 if Config.PROXY_HOPS:
     app.wsgi_app = ProxyFix(  # type: ignore[assignment]
-        app.wsgi_app,
-        x_for=Config.PROXY_HOPS,
-        x_proto=Config.PROXY_HOPS,
-        x_host=Config.PROXY_HOPS,
+        app.wsgi_app, x_for=Config.PROXY_HOPS, x_proto=Config.PROXY_HOPS, x_host=Config.PROXY_HOPS
     )
 CORS(app, origins=Config.cors_origins(), supports_credentials=True)
 
-API_PREFIXES = ("/EONIX/", "/api/", "/ai/")
+# Optional access gate: only visitors sent by the landing page get in (see eonix_gate.py)
+if Config.LANDING_URL:
+    try:
+        from eonix_gate import init_gate
 
+        init_gate(app)
+        logger.info("Access gate on: visitors must come from %s", Config.LANDING_URL)
+    except ImportError:
+        raise RuntimeError("LANDING_URL is set but eonix_gate.py is missing next to app.py") from None
 
-def is_api_path() -> bool:
-    return request.path.startswith(API_PREFIXES)
+API_PREFIX = "/EONIX/"
 
 
 @app.before_request
-def before_request() -> None:
+def before_request() -> Any:
     g.started = time.perf_counter()
     g.request_id = uuid.uuid4().hex[:12]
+    # Cookie sign-in needs a same-origin check on anything that changes data.
+    origin = request.headers.get("Origin")
+    if (origin and request.method in ("POST", "PATCH", "DELETE") and request.path.startswith(API_PREFIX)
+            and not request.headers.get("Authorization")
+            and origin not in {request.host_url.rstrip("/"), *Config.cors_origins()}):
+        return error_response("Cross-site request blocked", 403)
+    return None
 
 
 @app.after_request
@@ -1677,18 +1550,16 @@ def after_request(response: Any) -> Any:
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(self), geolocation=()"
     response.headers["X-Request-ID"] = getattr(g, "request_id", "-")
     if Config.IS_PRODUCTION and request.is_secure:
         response.headers["Strict-Transport-Security"] = "max-age=31536000"
-    if is_api_path() or request.path.startswith(("/login", "/logout")):
-        response.headers["Cache-Control"] = "no-store"
-    if request.path not in ("/health", "/EONIX/health"):
+    if request.path.startswith((API_PREFIX, "/login")):
+        response.headers.setdefault("Cache-Control", "no-store")
+    if request.path != "/health":
         elapsed_ms = (time.perf_counter() - getattr(g, "started", time.perf_counter())) * 1000
-        logger.info(
-            "%s %s -> %s %.0fms rid=%s",
-            request.method, request.path, response.status_code, elapsed_ms, getattr(g, "request_id", "-"),
-        )
+        logger.info("%s %s -> %s %.0fms rid=%s", request.method, request.path, response.status_code,
+                    elapsed_ms, getattr(g, "request_id", "-"))
     return response
 
 
@@ -1696,26 +1567,24 @@ def after_request(response: Any) -> Any:
 # Serialization
 # ---------------------------------------------------------------------------
 def serialize_user(user: UserDTO) -> Dict[str, Any]:
-    return {
-        "id": user.id,
-        "name": user.display_name,
-        "email": user.email,
-        "avatar": user.avatar_url,
-        "is_admin": user.is_admin,
-    }
+    return {"id": user.id, "name": user.display_name, "email": user.email, "avatar": user.avatar_url,
+            "is_admin": user.is_admin}
 
 
 def serialize_session(session_obj: SessionDTO) -> Dict[str, Any]:
     data = asdict(session_obj)
-    data["createdAt"] = iso_from_ts(session_obj.created_at)
-    data["updatedAt"] = iso_from_ts(session_obj.updated_at)
+    data.pop("user_id")
+    data["created_at"] = iso_from_ts(session_obj.created_at)
+    data["updated_at"] = iso_from_ts(session_obj.updated_at)
     return data
 
 
 def serialize_message(message: MessageDTO) -> Dict[str, Any]:
     data = asdict(message)
-    data["model_used"] = message.mode
-    data["createdAt"] = iso_from_ts(message.created_at)
+    data.pop("session_id")
+    data["versions"] = len(data.pop("variants"))
+    data["attachments"] = [{k: v for k, v in a.items() if k != "text"} for a in data["attachments"]]
+    data["created_at"] = iso_from_ts(message.created_at)
     return data
 
 
@@ -1723,8 +1592,7 @@ def serialize_message(message: MessageDTO) -> Dict[str, Any]:
 # Auth helpers
 # ---------------------------------------------------------------------------
 def current_user_from_token() -> Optional[UserDTO]:
-    token = JWTService.from_request()
-    payload = JWTService.verify(token)
+    payload = JWTService.verify(JWTService.from_request())
     if not payload:
         return None
     user = storage.get_user(as_str(payload.get("user_id")))
@@ -1733,13 +1601,12 @@ def current_user_from_token() -> Optional[UserDTO]:
     return user
 
 
-def start_login(user: UserDTO) -> str:
+def start_login(user: UserDTO) -> None:
     token, jti, expires = JWTService.create(user)
     storage.register_token(user.id, jti, expires)
     session.clear()  # new session on login prevents session fixation
     session.permanent = True
-    session["session_token"] = token
-    return token
+    session["session_token"] = token  # HttpOnly cookie; the token never appears in a URL
 
 
 def login_required(fn: Callable) -> Callable:
@@ -1754,27 +1621,27 @@ def login_required(fn: Callable) -> Callable:
     return wrapper
 
 
-def admin_required(fn: Callable) -> Callable:
+def conversation_required(fn: Callable) -> Callable:
+    """Signed in *and* the conversation in the URL belongs to this user."""
+
     @wraps(fn)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        user = current_user_from_token()
-        if not user:
-            return error_response("Authentication required", 401)
-        if not user.is_admin:
-            return error_response("Admin access required", 403)
-        g.user = user
-        return fn(*args, **kwargs)
+    @login_required
+    def wrapper(session_id: str, **kwargs: Any) -> Any:
+        session_obj = storage.get_session(session_id, g.user.id)
+        if not session_obj:
+            return error_response("Conversation not found", 404)
+        return fn(session_obj, **kwargs)
 
     return wrapper
 
 
 def limit_or_429(key: str, limit: int, window: int) -> Optional[Any]:
-    allowed, remaining, reset = rate_limiter.check(key, limit, window)
+    allowed, _, reset = rate_limiter.check(key, limit, window)
     if allowed:
-        g.rate_remaining = remaining
         return None
     retry_after = max(reset - unix_now(), 0)
-    response = jsonify({"success": False, "error": "Rate limited", "retry_after": round(retry_after, 2)})
+    response = jsonify({"success": False, "error": "Too many requests. Wait a moment and try again.",
+                        "retry_after": round(retry_after, 2)})
     response.status_code = 429
     response.headers["Retry-After"] = str(max(1, math.ceil(retry_after)))
     return response
@@ -1786,87 +1653,94 @@ def ip_limited(name: str) -> bool:
 
 
 def frontend_redirect(**params: str) -> Any:
-    return redirect(f"{Config.FRONTEND_URL}?{urlencode(params)}")
+    return redirect(f"{Config.FRONTEND_URL}?{urlencode(params)}" if params else Config.FRONTEND_URL)
 
 
 # ---------------------------------------------------------------------------
-# Routes: static and health
+# Routes: app shell and health
 # ---------------------------------------------------------------------------
 def frontend_file() -> Optional[str]:
-    for name in FRONTEND_FILES:
-        if (ROOT / name).is_file():
-            return name
-    return None
+    return next((name for name in FRONTEND_FILES if (ROOT / name).is_file()), None)
 
 
 @app.get("/")
 def index() -> Any:
     name = frontend_file()
     if not name:
-        return jsonify(
-            {"success": True, "service": Config.APP_NAME, "version": Config.VERSION, "status": "online"}
-        )
+        return jsonify({"success": True, "service": Config.APP_NAME, "version": Config.VERSION})
     response = send_from_directory(ROOT, name)
     response.headers["Cache-Control"] = "no-cache"
     return response
 
 
-def public_modes() -> List[Dict[str, Any]]:
-    return [
-        {
-            "id": spec.id,
-            "label": spec.label,
-            "description": spec.description,
-            "available": model_diagnostics.mode_available(spec.id),
-        }
-        for spec in MODE_SPECS.values()
-    ]
+APP_ICON = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect width="40" height="40" rx="9" fill="#09090B"/>'
+    '<path fill="#ff3350" d="M9 7H37L32 13H4Z"/><path fill="#fff" d="M8 17H29L25 23H4Z"/>'
+    '<path fill="#C8102E" d="M8 27H36L31 33H3Z"/></svg>'
+)
+
+
+@app.get("/icon.svg")
+def icon() -> Any:
+    return Response(APP_ICON, mimetype="image/svg+xml")
+
+
+@app.get("/manifest.webmanifest")
+def manifest() -> Any:
+    response = jsonify({
+        "name": "EONIX", "short_name": "EONIX", "start_url": "/", "display": "standalone",
+        "background_color": "#09090B", "theme_color": "#09090B",
+        "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}],
+    })
+    response.mimetype = "application/manifest+json"
+    return response
 
 
 @app.get("/health")
-@app.get("/EONIX/health")
 def health() -> Any:
-    return jsonify(
-        {
-            "success": True,
-            "status": "healthy",
-            "version": Config.VERSION,
-            "time": iso_now(),
-            "uptime_seconds": int(unix_now() - STARTED_AT),
-            "modes": public_modes(),
-        }
-    )
+    return jsonify({"success": True, "status": "healthy", "version": Config.VERSION,
+                    "uptime_seconds": int(unix_now() - STARTED_AT)})
 
 
-@app.get("/EONIX/modes")
-def modes() -> Any:
-    return jsonify({"success": True, "modes": public_modes()})
+@app.get("/EONIX/capabilities")
+def capabilities() -> Any:
+    return jsonify({
+        "success": True,
+        "modes": [
+            {"id": s.id, "description": s.description, "available": model_diagnostics.mode_available(s.id)}
+            for s in MODE_SPECS.values()
+        ],
+        "web_search": bool(Config.GEMINI_KEY and Config.ENABLE_WEB_SEARCH),
+        "max_files": Config.MAX_FILES,
+        "max_upload_bytes": Config.MAX_UPLOAD_BYTES,
+        "max_message_length": Config.MAX_MESSAGE_LENGTH,
+    })
 
 
-@app.get("/EONIX/diagnostics/modes")
-@admin_required
-def mode_diagnostics() -> Any:
-    return jsonify({"success": True, **model_diagnostics.all_modes_report()})
+@app.get("/EONIX/diagnostics")
+@login_required
+def diagnostics() -> Any:
+    if not g.user.is_admin:
+        return error_response("Admin access required", 403)
+    return jsonify({"success": True, **model_diagnostics.all_modes_report(), "feedback": storage.feedback_totals()})
 
 
 # ---------------------------------------------------------------------------
 # Auth: Google OAuth
 # ---------------------------------------------------------------------------
 @app.get("/EONIX/sign-in")
-@app.get("/login/google")
 def google_login() -> Any:
     if ip_limited("auth"):
         return frontend_redirect(error="Too many attempts, try again soon")
 
     if Config.ENVIRONMENT == "development" and Config.ALLOW_DEV_LOGIN and not Config.GOOGLE_CLIENT_ID:
-        user = storage.create_or_update_user(None, "operator@EONIX.local", "Operator")
-        token = start_login(user)
-        return frontend_redirect(token=token)
+        start_login(storage.create_or_update_user(None, "operator@EONIX.local", "Operator"))
+        return frontend_redirect()
 
     if not (Config.GOOGLE_CLIENT_ID and Config.GOOGLE_CLIENT_SECRET):
         return frontend_redirect(error="OAuth not configured")
 
-    state = Security.token(32)
+    state = secrets.token_urlsafe(32)
     session["oauth_state"] = state
     session["oauth_state_at"] = unix_now()
     params = {
@@ -1878,7 +1752,6 @@ def google_login() -> Any:
         "prompt": "select_account",
     }
     return redirect(f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(params)}")
-
 
 @app.get("/login/callback")
 @app.get("/EONIX/auth/callback")
@@ -1947,8 +1820,8 @@ def google_callback() -> Any:
             name=as_str(info.get("name")),
             avatar=as_str(info.get("picture")),
         )
-        token = start_login(user)
-        return frontend_redirect(token=token)
+        start_login(user)
+        return frontend_redirect()
     except PermissionError as exc:
         logger.warning("OAuth account conflict: %s", exc)
         return frontend_redirect(error="Account conflict")
@@ -1957,286 +1830,348 @@ def google_callback() -> Any:
         return frontend_redirect(error="Auth failed")
 
 
-@app.route("/EONIX/sign-out", methods=["GET", "POST"])
-@app.route("/logout", methods=["GET", "POST"])
+@app.post("/EONIX/sign-out")
 def logout() -> Any:
-    # Revoke every token this browser could be using (header and cookie).
-    candidates = {JWTService.from_request(), session.get("session_token")}
-    for token in candidates:
+    for token in {JWTService.from_request(), session.get("session_token")}:
         payload = JWTService.verify(token)
         if payload:
             storage.revoke_token(as_str(payload.get("user_id")), as_str(payload.get("jti")))
     session.clear()
-    if request.method == "POST":
-        return jsonify({"success": True})
-    return redirect(Config.FRONTEND_URL)
+    return jsonify({"success": True})
 
 
 @app.get("/EONIX/me")
-@app.get("/api/me")
 def me() -> Any:
     user = current_user_from_token()
     if not user:
         return error_response("Not authenticated", 401)
-    return jsonify({"success": True, "user": serialize_user(user), "token": JWTService.from_request()})
+    return jsonify({"success": True, "user": serialize_user(user)})
 
 
 # ---------------------------------------------------------------------------
 # Conversations
 # ---------------------------------------------------------------------------
 @app.get("/EONIX/conversations")
-@app.get("/ai/sessions")
 @login_required
 def list_conversations() -> Any:
     limited = limit_or_429(f"sessions:{g.user.id}", Config.RATE_LIMIT_SESSIONS, Config.RATE_LIMIT_WINDOW)
     if limited:
         return limited
     sessions = [serialize_session(item) for item in storage.get_user_sessions(g.user.id)]
-    return jsonify({"success": True, "conversations": sessions, "sessions": sessions})
+    return jsonify({"success": True, "conversations": sessions})
 
 
 @app.post("/EONIX/conversations")
-@app.post("/ai/session")
 @login_required
 def create_conversation() -> Any:
     limited = limit_or_429(f"sessions:{g.user.id}", Config.RATE_LIMIT_SESSIONS, Config.RATE_LIMIT_WINDOW)
     if limited:
         return limited
-    data = json_body()
     try:
-        session_obj = storage.create_session(g.user.id, as_str(data.get("title")) or "New Conversation")
+        session_obj = storage.create_session(g.user.id, as_str(json_body().get("title")) or "New Conversation")
     except LimitError as exc:
         return error_response(str(exc), 409)
-    payload = serialize_session(session_obj)
-    return jsonify(
-        {
-            "success": True,
-            "conversation": payload,
-            "session": payload,
-            "conversation_id": session_obj.id,
-            "session_id": session_obj.id,
-        }
-    )
+    return jsonify({"success": True, "conversation": serialize_session(session_obj)})
+
+
+@app.delete("/EONIX/conversations")
+@login_required
+def delete_all_conversations() -> Any:
+    return jsonify({"success": True, "deleted": storage.delete_all_sessions(g.user.id)})
 
 
 @app.get("/EONIX/conversations/<session_id>")
-@app.get("/ai/session/<session_id>")
-@login_required
-def get_conversation(session_id: str) -> Any:
-    session_obj = storage.get_session(session_id, g.user.id)
-    if not session_obj:
-        return error_response("Conversation not found", 404)
-    messages = [serialize_message(item) for item in storage.get_messages(session_id)]
-    payload = serialize_session(session_obj)
-    return jsonify({"success": True, "conversation": payload, "session": payload, "messages": messages})
+@conversation_required
+def get_conversation(session_obj: SessionDTO) -> Any:
+    messages = [serialize_message(item) for item in storage.get_messages(session_obj.id)]
+    return jsonify({"success": True, "conversation": serialize_session(session_obj), "messages": messages})
+
+
+@app.patch("/EONIX/conversations/<session_id>")
+@conversation_required
+def update_conversation(session_obj: SessionDTO) -> Any:
+    data = json_body()
+    storage.update_session(
+        session_obj,
+        title=as_str(data.get("title")) if as_str(data.get("title")).strip() else None,
+        pinned=data["pinned"] if isinstance(data.get("pinned"), bool) else None,
+        archived=data["archived"] if isinstance(data.get("archived"), bool) else None,
+    )
+    return jsonify({"success": True, "conversation": serialize_session(session_obj)})
 
 
 @app.delete("/EONIX/conversations/<session_id>")
-@app.delete("/ai/session/<session_id>")
-@login_required
-def delete_conversation(session_id: str) -> Any:
-    if storage.delete_session(session_id, g.user.id):
-        return jsonify({"success": True})
-    return error_response("Conversation not found", 404)
+@conversation_required
+def delete_conversation(session_obj: SessionDTO) -> Any:
+    storage.delete_session(session_obj.id, session_obj.user_id)
+    return jsonify({"success": True})
 
 
-@app.post("/EONIX/conversations/<session_id>/messages")
-@app.post("/ai/session/<session_id>/message")
+@app.post("/EONIX/conversations/<session_id>/messages/<message_id>/feedback")
+@conversation_required
+def message_feedback(session_obj: SessionDTO, message_id: str) -> Any:
+    message = storage.get_message(session_obj.id, message_id)
+    if not message or message.role != "assistant":
+        return error_response("Message not found", 404)
+    rating = as_str(json_body().get("rating"))
+    storage.set_feedback(message, rating if rating in ("up", "down") else "")
+    return jsonify({"success": True, "message": serialize_message(message)})
+
+
+@app.post("/EONIX/conversations/<session_id>/messages/<message_id>/version")
+@conversation_required
+def message_version(session_obj: SessionDTO, message_id: str) -> Any:
+    message = storage.get_message(session_obj.id, message_id)
+    index = json_body().get("index")
+    if not message or not isinstance(index, int) or not storage.set_variant(message, index):
+        return error_response("Version not found", 404)
+    return jsonify({"success": True, "message": serialize_message(message)})
+
+
+@app.get("/EONIX/search")
 @login_required
-def send_message_route(session_id: str) -> Any:
-    limited = limit_or_429(f"msg:{g.user.id}", Config.RATE_LIMIT_MESSAGES, Config.RATE_LIMIT_WINDOW)
+def search_conversations() -> Any:
+    query = Security.clean_text(request.args.get("q"), 100)
+    results = storage.search(g.user.id, query) if query else []
+    return jsonify({"success": True, "results": results})
+
+
+@app.get("/EONIX/export")
+@login_required
+def export_conversations() -> Any:
+    conversations = [
+        {**serialize_session(s), "messages": [serialize_message(m) for m in storage.get_messages(s.id)]}
+        for s in storage.get_user_sessions(g.user.id)
+    ]
+    return jsonify({"success": True, "app": Config.APP_NAME, "exported_at": iso_now(), "conversations": conversations})
+
+
+@app.post("/EONIX/import")
+@login_required
+def import_conversations() -> Any:
+    limited = limit_or_429(f"import:{g.user.id}", 5, Config.RATE_LIMIT_WINDOW)
     if limited:
         return limited
+    conversations = json_body().get("conversations")
+    if not isinstance(conversations, list):
+        return error_response("That file is not an EONIX export", 400)
+    return jsonify({"success": True, "imported": storage.import_sessions(g.user.id, conversations)})
 
-    if not storage.get_session(session_id, g.user.id):
+
+# ---------------------------------------------------------------------------
+# Chat: one streaming endpoint for send, edit, regenerate and Second Lens
+# ---------------------------------------------------------------------------
+def sse(event: str, **data: Any) -> str:
+    return f"data: {json.dumps({'type': event, **data}, ensure_ascii=False)}\n\n"
+
+
+def offline_reply() -> str:
+    return "EONIX could not reach the live model network for this request. Please try again in a moment."
+
+
+def reply_events(cancel: threading.Event, mode: str, system: str, turns: List[Dict[str, Any]], web: bool,
+                 reasoning: bool, result: Dict[str, Any]) -> Iterator[str]:
+    """Stream one answer to the browser while collecting it into `result`."""
+    events = ai_service.stream(mode, system, turns, web, reasoning)
+    try:
+        for kind, value in events:
+            if cancel.is_set():
+                result["stopped"] = True
+                break
+            if kind == "delta":
+                result["content"] += value
+                yield sse("delta", text=value)
+            elif kind == "thought":
+                result["thought"] = (result["thought"] + value)[:20000]
+                yield sse("thought", text=value)
+            elif kind == "sources":
+                result["sources"] = value
+                yield sse("sources", sources=value)
+            elif kind == "notice":
+                yield sse("notice", text=value)
+            else:  # reset: a model failed before answering, so drop its partial thoughts
+                result["thought"], result["sources"] = "", []
+                yield sse("reset")
+    finally:
+        events.close()
+
+
+@app.post("/EONIX/stop")
+@login_required
+def stop_reply() -> Any:
+    in_flight.stop(g.user.id)
+    return jsonify({"success": True})
+
+
+@app.post("/EONIX/conversations/<session_id>/stream")
+@login_required
+def stream_route(session_id: str) -> Any:
+    """Body: {action: send|edit|regenerate|lens, prompt, mode, message_id, lens, files,
+    web_search, reasoning, aspect_ratio, profile, history (temporary chats only)}"""
+    user_id = g.user.id
+    temporary = session_id == "temporary"
+    session_obj = None if temporary else storage.get_session(session_id, user_id)
+    if not temporary and not session_obj:
         return error_response("Conversation not found", 404)
 
     data = json_body()
-    raw_prompt = as_str(data.get("prompt") or data.get("message"))
-    mode = normalize_mode(data.get("mode") or data.get("model"))
-    prompt = Security.clean_text(raw_prompt, Config.MAX_STORED_MESSAGE_LENGTH)
-    if not prompt:
-        return error_response("Empty message", 400)
+    action = as_str(data.get("action")) or "send"
+    if action not in ("send", "edit", "regenerate", "lens") or (temporary and action != "send"):
+        return error_response("Unknown action", 400)
+    mode = normalize_mode(data.get("mode"))
+    prompt = Security.clean_text(as_str(data.get("prompt")), Config.MAX_STORED_MESSAGE_LENGTH)
     if len(prompt) > Config.MAX_MESSAGE_LENGTH:
         return error_response(f"Message too long (max {Config.MAX_MESSAGE_LENGTH} characters)", 413)
 
-    if not in_flight.acquire(g.user.id):
+    bucket, limit = ("media", Config.RATE_LIMIT_MEDIA) if mode == FORGE_MODE else ("msg", Config.RATE_LIMIT_MESSAGES)
+    limited = limit_or_429(f"{bucket}:{user_id}", limit, Config.RATE_LIMIT_WINDOW)
+    if limited:
+        return limited
+
+    history = [] if temporary else storage.get_messages(session_id)
+    target: Optional[MessageDTO] = None
+    records: List[Dict[str, Any]] = []
+    blobs: Dict[str, Tuple[str, str]] = {}
+    lens = ""
+
+    if action in ("send", "edit"):
+        try:
+            records, blobs = parse_files(data.get("files"))
+        except ValueError as exc:
+            return error_response(str(exc), 400)
+    if action == "edit":
+        target = next((m for m in history if m.id == data.get("message_id") and m.role == "user"), None)
+        if not target:
+            return error_response("Message not found", 404)
+        records = records or target.attachments  # keep the files the prompt already had
+        history = history[: history.index(target)]
+    elif action == "regenerate":
+        main = [m for m in history if not m.lens]
+        if not main:
+            return error_response("Nothing to regenerate", 400)
+        if main[-1].role == "assistant":
+            target = main[-1]
+            history = history[: history.index(target)]
+        mode = normalize_mode(data.get("mode") or (target or main[-1]).mode)
+    elif action == "lens":
+        lens = as_str(data.get("lens"))
+        target = next((m for m in history if m.id == data.get("message_id") and m.role == "assistant"), None)
+        if lens not in LENSES or not target or target.error:
+            return error_response("Message not found", 404)
+        history = history[: history.index(target) + 1]
+        if target.lens:  # looking again at a lens reply
+            history[-1] = MessageDTO(**{**asdict(target), "lens": ""})
+
+    if action in ("send", "edit"):
+        if not prompt and not records:
+            return error_response("Empty message", 400)
+        if mode == FORGE_MODE and not prompt:
+            return error_response("Describe the image you want", 400)
+        prompt = prompt or "Please look at the attached file(s)."
+    if mode == FORGE_MODE and (action == "lens" or not model_diagnostics.mode_available(FORGE_MODE)):
+        return error_response("Image creation is not switched on yet." if action != "lens"
+                              else "Second Lens works with text replies.", 400 if action == "lens" else 503)
+
+    cancel = in_flight.acquire(user_id)
+    if cancel is None:
         return error_response("Your previous request is still being processed. Please wait.", 429)
 
     try:
-        prior_messages = storage.get_messages(session_id)
-        is_first = len(prior_messages) == 0
+        blob_cache.put(blobs)
+        user_message = None
+        if temporary:
+            for row in (data.get("history") or [])[-Config.MAX_HISTORY_MESSAGES:]:
+                if isinstance(row, dict) and row.get("role") in ("user", "assistant"):
+                    history.append(MessageDTO("", "", row["role"],
+                                              Security.clean_text(row.get("content"), Config.MAX_HISTORY_CHARS)))
+        if action in ("send", "edit"):
+            is_first = not history
+            if action == "edit":
+                storage.truncate_from(session_id, target.id)
+                target = None
+            if temporary:
+                user_message = MessageDTO(new_id("msg"), "", "user", prompt, mode, unix_now(), records)
+            else:
+                user_message = storage.add_message(session_id, "user", prompt, mode, attachments=records)
+                if is_first:
+                    storage.update_session(session_obj, title=prompt if data.get("prompt") else records[0]["name"])
+            history.append(user_message)
 
-        # Chat in Forge mode creates an image instead of failing with a text error.
-        if mode == FORGE_MODE:
-            return _forge_in_chat(session_id, prompt, data, is_first)
-
-        storage.add_message(session_id, "user", prompt, mode)
-        result = ai_service.generate(prompt, mode, prior_messages)
-        assistant = storage.add_message(session_id, "assistant", result.text, result.mode, error=result.degraded)
-        if is_first:
-            storage.update_title(session_id, prompt)
-
-        return jsonify(
-            {
-                "success": True,
-                "response": result.text,
-                "message": serialize_message(assistant),
-                "mode": result.mode,
-                "model": result.mode,
-                "response_time": result.elapsed,
-                "degraded": result.degraded,
-                "is_first_message": is_first,
-                "remaining_requests": getattr(g, "rate_remaining", None),
-            }
-        )
-    except KeyError:
-        return error_response("Conversation not found", 404)
+        profile = data.get("profile")
+        system = ai_service.build_system(mode, profile)
+        turns = ai_service.build_turns(history)
+        if lens:
+            turns.append({"role": "user", "text": LENSES[lens], "files": []})
+        web = data.get("web_search") is True and Config.ENABLE_WEB_SEARCH
+        reasoning = data.get("reasoning") is True
+        ratio = as_str(data.get("aspect_ratio")) or "1:1"
     except LimitError as exc:
+        in_flight.release(user_id)
         return error_response(str(exc), 409)
-    finally:
-        in_flight.release(g.user.id)
+    except Exception:
+        in_flight.release(user_id)
+        raise
 
+    result: Dict[str, Any] = {"content": "", "thought": "", "sources": [], "stopped": False,
+                              "error": False, "attachments": []}
+    saved = {"done": False}
 
-def _forge_in_chat(session_id: str, prompt: str, data: Dict[str, Any], is_first: bool) -> Any:
-    limited = limit_or_429(f"media:{g.user.id}", Config.RATE_LIMIT_MEDIA, Config.RATE_LIMIT_WINDOW)
-    if limited:
-        return limited
-    try:
-        image_url, mode, elapsed = ai_service.create_image(
-            prompt[:1600], as_str(data.get("aspect_ratio") or data.get("aspectRatio")) or "1:1"
-        )
-    except ProviderUnavailable as exc:
-        return error_response(str(exc), 503)
-    except ValueError as exc:
-        return error_response(str(exc), 400)
-
-    caption = f"Image created: {prompt[:200]}"
-    storage.add_message(session_id, "user", prompt, mode)
-    assistant = storage.add_message(
-        session_id, "assistant", caption, mode, [{"url": image_url, "caption": prompt[:200], "alt": prompt[:200]}]
-    )
-    if is_first:
-        storage.update_title(session_id, prompt)
-    return jsonify(
-        {
-            "success": True,
-            "response": caption,
-            "message": serialize_message(assistant),
-            "image_url": image_url,
-            "mode": mode,
-            "model": mode,
-            "response_time": elapsed,
-            "degraded": False,
-            "is_first_message": is_first,
-            "remaining_requests": getattr(g, "rate_remaining", None),
-        }
-    )
-
-
-# ---------------------------------------------------------------------------
-# Vision and image generation
-# ---------------------------------------------------------------------------
-@app.post("/EONIX/vision/analyze")
-@app.post("/ai/analyze-image")
-@login_required
-def analyze_image_route() -> Any:
-    limited = limit_or_429(f"media:{g.user.id}", Config.RATE_LIMIT_MEDIA, Config.RATE_LIMIT_WINDOW)
-    if limited:
-        return limited
-
-    data = json_body()
-    session_id = as_str(data.get("conversation_id") or data.get("session_id")) or None
-    if session_id and not storage.get_session(session_id, g.user.id):
-        return error_response("Conversation not found", 404)
-
-    prompt = Security.clean_text(as_str(data.get("prompt")), 2000) or "Describe this image in detail."
-
-    if not in_flight.acquire(g.user.id):
-        return error_response("Your previous request is still being processed. Please wait.", 429)
-    try:
-        image_b64, mime_type = parse_image_payload(data.get("image"))
-        analysis, mode, elapsed = ai_service.analyze_image(image_b64, mime_type, prompt)
-    except ValueError as exc:
-        return error_response(str(exc), 400)
-    except ProviderUnavailable as exc:
-        return error_response(str(exc), 503)
-    except Exception as exc:
-        logger.error("Vision failed: %s", redact(exc))
-        return error_response("Image analysis failed", 503)
-    finally:
-        in_flight.release(g.user.id)
-
-    if session_id:
+    def save() -> Optional[MessageDTO]:
+        """Keep whatever was produced, even if the browser went away."""
+        if saved["done"] or not (result["content"] or result["attachments"]):
+            return None
+        saved["done"] = True
+        values = dict(result, content=Security.clean_text(result["content"], Config.MAX_STORED_MESSAGE_LENGTH))
+        if temporary:
+            return MessageDTO(new_id("msg"), "", "assistant", mode=mode, created_at=unix_now(), **values)
+        if not storage.get_session(session_id, user_id):
+            return None  # deleted while we were answering
+        if action == "regenerate" and target:
+            storage.add_variant(target, mode=mode, **values)
+            return target
+        content = values.pop("content")
         try:
-            storage.add_message(session_id, "assistant", analysis, mode)
-        except (KeyError, LimitError):
-            pass
-    return jsonify(
-        {
-            "success": True,
-            "analysis": analysis,
-            "response": analysis,
-            "mode": mode,
-            "model": mode,
-            "response_time": elapsed,
-        }
-    )
+            return storage.add_message(session_id, "assistant", content, mode, lens=lens, **values)
+        except LimitError:
+            return None
 
-
-@app.post("/EONIX/forge/create")
-@app.post("/ai/generate-image")
-@login_required
-def generate_image_route() -> Any:
-    limited = limit_or_429(f"media:{g.user.id}", Config.RATE_LIMIT_MEDIA, Config.RATE_LIMIT_WINDOW)
-    if limited:
-        return limited
-
-    data = json_body()
-    session_id = as_str(data.get("conversation_id") or data.get("session_id")) or None
-    if session_id and not storage.get_session(session_id, g.user.id):
-        return error_response("Conversation not found", 404)
-
-    prompt = Security.clean_text(as_str(data.get("prompt")), 1600)
-    if not prompt:
-        return error_response("No prompt provided", 400)
-
-    if not in_flight.acquire(g.user.id):
-        return error_response("Your previous request is still being processed. Please wait.", 429)
-    try:
-        image_url, mode, elapsed = ai_service.create_image(
-            prompt, as_str(data.get("aspect_ratio") or data.get("aspectRatio")) or "1:1"
-        )
-    except ValueError as exc:
-        return error_response(str(exc), 400)
-    except ProviderUnavailable as exc:
-        return error_response(str(exc), 503)
-    except Exception as exc:
-        logger.error("Image generation failed: %s", redact(exc))
-        return error_response("Image generation failed", 503)
-    finally:
-        in_flight.release(g.user.id)
-
-    caption = f"Image created: {prompt}"
-    if session_id:
+    def generate() -> Iterator[str]:
         try:
-            storage.add_message(
-                session_id, "assistant", caption, mode,
-                [{"url": image_url, "caption": prompt, "alt": prompt}],
-            )
-        except (KeyError, LimitError):
-            pass
-    return jsonify(
-        {
-            "success": True,
-            "image_url": image_url,
-            "url": image_url,
-            "mode": mode,
-            "model": mode,
-            "caption": caption,
-            "response_time": elapsed,
-        }
-    )
+            yield sse("start", user_message=serialize_message(user_message) if user_message else None,
+                      mode=mode)
+            try:
+                if mode == FORGE_MODE:
+                    url = ai_service.create_image(prompt or history[-1].content, ratio)
+                    result["content"] = "Here is your image."
+                    result["attachments"] = [{"id": new_id("att"), "kind": "generated", "url": url,
+                                              "name": "eonix-image", "mime": url[5:url.index(";")]}]
+                else:
+                    yield from reply_events(cancel, mode, system, turns, web, reasoning, result)
+            except ProviderUnavailable as exc:
+                if mode == FORGE_MODE or action in ("regenerate", "lens"):
+                    yield sse("error", error=str(exc) if mode == FORGE_MODE else offline_reply())
+                    return
+                result.update(content=offline_reply(), error=True, thought="", sources=[])
+            except ProviderError as exc:  # failed part way through: keep the partial text
+                result["stopped"] = True
+                yield sse("notice", text=str(exc))
+            message = save()
+            yield sse("done", message=serialize_message(message) if message else None,
+                      conversation=None if temporary else serialize_session(session_obj))
+        except GeneratorExit:
+            result["stopped"] = True
+            raise
+        except Exception as exc:
+            logger.exception("Stream failed: %s", redact(exc))
+            yield sse("error", error="Something went wrong while answering.")
+        finally:
+            save()
+
+    response = Response(generate(), mimetype="text/event-stream")
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Accel-Buffering"] = "no"  # tell proxies not to hold the stream back
+    response.call_on_close(lambda: in_flight.release(user_id, cancel))
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -2245,7 +2180,7 @@ def generate_image_route() -> Any:
 @app.errorhandler(HTTPException)
 def handle_http_exception(exc: HTTPException) -> Any:
     code = exc.code or 500
-    if is_api_path():
+    if request.path.startswith(API_PREFIX):
         message = {404: "Not found", 405: "Method not allowed", 413: "Payload too large"}.get(code, exc.name)
         return error_response(message, code)
     # Single-page-app fallback for unknown browser routes (never for files like /x.js).
@@ -2253,9 +2188,7 @@ def handle_http_exception(exc: HTTPException) -> Any:
         name = frontend_file()
         if name:
             return send_from_directory(ROOT, name)
-    if code == 413:
-        return error_response("Payload too large", 413)
-    return error_response(exc.name, code)
+    return error_response("Payload too large" if code == 413 else exc.name, code)
 
 
 @app.errorhandler(Exception)
@@ -2281,10 +2214,6 @@ def run_boot_probes() -> None:
             seen.add(key)
             if not model_diagnostics.provider_configured(candidate.provider):
                 model_diagnostics.record_boot_probe(*key, False, "provider key missing")
-                continue
-            reason = model_diagnostics.deprecated_reason(*key)
-            if reason:
-                model_diagnostics.record_boot_probe(*key, False, reason)
                 continue
             ok, detail = ai_service.probe_candidate(candidate)
             model_diagnostics.record_boot_probe(*key, ok, detail)
