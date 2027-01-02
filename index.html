@@ -246,6 +246,34 @@ dialog::backdrop{background:rgba(4,4,6,.66);backdrop-filter:blur(8px)}
   .tabs{flex-direction:row;flex-wrap:wrap;border-right:0;border-bottom:1px solid var(--line);padding:8px}
   .spectrum button{padding-left:4px;padding-right:4px;font-size:.73em}
   .panes{padding:0 16px 18px}
+  /* phone: give the conversation the room */
+  .rail{padding:5px 10px;gap:2px}
+  .rail .logo{width:26px;height:26px}
+  .rb{width:38px;height:38px}
+  .avatar{width:34px;height:34px;border-radius:11px}
+  .crumb{padding:2px 12px;min-height:34px}
+  .crumb h2{font-size:.85em}
+  .pill{width:34px;height:30px;padding:0;justify-content:center;font-size:0}
+  .pill svg.i{width:17px;height:17px}
+  .thread{padding-top:2px;padding-bottom:12px}
+  .turn{margin-bottom:16px}
+  .turn.user{padding:9px 12px 6px}
+  .turn.user .text{font-size:1em}
+  .turn.lens{margin-left:10px;padding-left:12px}
+  .welcome .full{font-size:.74em}
+  .stage:has(#input:focus) .ideas,.stage:has(#input:focus) .welcome .full,.stage:has(#input:focus) .welcome::before{display:none}
+  .dock{border-radius:18px}
+  .spectrum{padding:3px 4px 0}
+  .spectrum button{padding:3px 4px 5px}
+  #input{font-size:16px;padding:8px 13px 2px;min-height:38px;max-height:120px}
+  .tools{padding:0 6px 6px;gap:2px}
+  .tb{height:32px;min-width:32px}
+  .send{width:38px;height:38px}
+  .dock-wrap{padding-bottom:calc(4px + env(safe-area-inset-bottom))}
+  .jump{bottom:150px}
+  .canvas header{padding:8px}
+  dialog#settings{width:100vw;height:100dvh;max-height:100dvh;border-radius:0;border:0}
+  #palette{margin-top:4vh}
 }
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 </style>
@@ -380,7 +408,7 @@ dialog::backdrop{background:rgba(4,4,6,.66);backdrop-filter:blur(8px)}
 
       <section data-pane="data">
         <h3>Your data</h3>
-        <p>Your messages and files are sent to third-party AI providers to create replies. Chats are kept on the EONIX server and may be cleared when it restarts, so export anything you need. Personalisation and saved prompts stay in this browser.</p>
+        <p>Your messages and files are sent to third-party AI providers to create replies. Chats are kept on the EONIX server and may be cleared when it restarts, so export anything you need. Personalisation and saved prompts stay in this browser. For security, EONIX also records when you sign in or open it: the time, your name and email, your IP address and browser.</p>
         <div class="row">
           <button class="btn" data-act="exportAll">Export all chats</button>
           <button class="btn" data-act="import">Import chats</button>
@@ -1082,7 +1110,7 @@ const chatOf = el => S.chats.find(c => c.id === el.closest("[data-id]")?.dataset
 
 const ACTIONS = {
   drawer() { const open = !$("app").classList.contains("open"); setDrawer(open); S.set.drawer = open; saveSettings(); },
-  new: () => openChat(null).then(() => $("input").focus()),
+  new: () => openChat(null).then(() => { if (matchMedia("(pointer:fine)").matches) $("input").focus(); }),
   palette() { $("q").value = ""; $("palette").showModal(); return search(""); },
   result(el) { $("palette").close(); return openChat(el.dataset.id); },
   settings() { renderSettings(); showTab("account"); $("settings").showModal(); },
@@ -1313,7 +1341,7 @@ async function boot() {
     $("gate").hidden = true; $("app").hidden = false;
     setDrawer(S.set.drawer && matchMedia("(min-width:1101px)").matches);
     applyLook(); renderDock(); renderChats(); renderThread();
-    $("input").focus();
+    if (matchMedia("(pointer:fine)").matches) $("input").focus(); // on phones the keyboard waits for a tap
   } catch (failure) {
     clearTimeout(waking);
     $("gateNote").textContent = "Could not reach EONIX. Refresh to try again.";
