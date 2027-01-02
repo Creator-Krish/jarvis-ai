@@ -28,6 +28,7 @@ import atexit
 import base64
 import binascii
 import hmac
+import ipaddress
 import json
 import logging
 import math
@@ -314,10 +315,27 @@ def redact(text: Any, limit: int = 300) -> str:
     return out[:limit]
 
 
+def _valid_ip(value: str) -> Optional[ipaddress._BaseAddress]:
+    try:
+        return ipaddress.ip_address(value.strip())
+    except ValueError:
+        return None
+
+
 def client_ip() -> str:
-    # ProxyFix already resolved X-Forwarded-For using the configured hop count,
-    # so remote_addr cannot be spoofed by a client-supplied header.
-    return request.remote_addr or "0.0.0.0"
+    # Behind Render the server only sees an internal address, so prefer what the
+    # edge network passes on. Cloudflare's header cannot be set by a visitor.
+    edge = _valid_ip(request.headers.get("CF-Connecting-IP", ""))
+    if edge:
+        return str(edge)
+    direct = request.remote_addr or "0.0.0.0"
+    found = _valid_ip(direct)
+    if found is None or found.is_private or found.is_loopback:
+        for part in request.headers.get("X-Forwarded-For", "").split(","):
+            candidate = _valid_ip(part)
+            if candidate and candidate.is_global:
+                return str(candidate)
+    return direct
 
 
 def error_response(message: str, status: int) -> Tuple[Any, int]:
@@ -1768,10 +1786,15 @@ _log_lock = threading.Lock()
 def _send_log(entry: Dict[str, Any]) -> None:
     url = os.environ.get("LOG_ENDPOINT", "").strip()
     if not url:
+        logger.warning("Activity log is not being sent to the sheet: LOG_ENDPOINT is not set in Render.")
         return
     body = dict(entry, key=os.environ.get("LOG_KEY", ""))
     try:
-        requests.post(url, data=body, timeout=15)
+        reply = requests.post(url, data=body, timeout=20)
+        if reply.status_code != 200:
+            logger.warning("Activity log: the Google script answered HTTP %s. Check that it is deployed for Anyone.", reply.status_code)
+        elif '"ok":true' not in reply.text.replace(" ", ""):
+            logger.warning("Activity log: the sheet rejected the entry. LOG_KEY here must match LOG_KEY in the script, and the script needs a New version deployed.")
     except requests.RequestException as exc:
         logger.warning("Activity log could not be sent: %s", exc.__class__.__name__)
 
