@@ -1607,6 +1607,7 @@ def start_login(user: UserDTO) -> None:
     session.clear()  # new session on login prevents session fixation
     session.permanent = True
     session["session_token"] = token  # HttpOnly cookie; the token never appears in a URL
+    log_activity("sign-in", user)
 
 
 def login_required(fn: Callable) -> Callable:
@@ -1753,6 +1754,63 @@ def google_login() -> Any:
     }
     return redirect(f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(params)}")
 
+# ---------------------------------------------------------------------------
+# Activity log: who entered EONIX and when
+# ---------------------------------------------------------------------------
+# Recent entries stay in memory for the admin page. If LOG_ENDPOINT is set
+# (the Google Apps Script link) every entry is also sent there, so the record
+# survives Render restarts. LOG_KEY must match the key inside that script.
+ACTIVITY: Deque[Dict[str, Any]] = deque(maxlen=500)
+_last_open: Dict[str, float] = {}
+_log_lock = threading.Lock()
+
+
+def _send_log(entry: Dict[str, Any]) -> None:
+    url = os.environ.get("LOG_ENDPOINT", "").strip()
+    if not url:
+        return
+    body = dict(entry, key=os.environ.get("LOG_KEY", ""))
+    try:
+        requests.post(url, data=body, timeout=15)
+    except requests.RequestException as exc:
+        logger.warning("Activity log could not be sent: %s", exc.__class__.__name__)
+
+
+def log_activity(kind: str, user: Optional[UserDTO] = None) -> None:
+    entry = {
+        "kind": kind,
+        "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "name": user.display_name if user else "",
+        "email": user.email if user else "",
+        "ip": client_ip(),
+        "agent": (request.headers.get("User-Agent") or "")[:160],
+    }
+    with _log_lock:
+        ACTIVITY.append(entry)
+    logger.info("ACTIVITY %s %s %s", kind, entry["email"] or "-", entry["ip"])
+    threading.Thread(target=_send_log, args=(entry,), daemon=True).start()
+
+
+def log_open(user: UserDTO) -> None:
+    """One 'open' entry per person per 30 minutes, so refreshes do not flood the log."""
+    now = time.time()
+    with _log_lock:
+        if now - _last_open.get(user.id, 0) < 1800:
+            return
+        _last_open[user.id] = now
+    log_activity("open", user)
+
+
+@app.get("/EONIX/activity")
+@login_required
+def activity() -> Any:
+    if not g.user.is_admin:
+        return error_response("Admin only", 403)
+    with _log_lock:
+        rows = list(ACTIVITY)[::-1]
+    return jsonify({"success": True, "activity": rows})
+
+
 @app.get("/login/callback")
 @app.get("/EONIX/auth/callback")
 def google_callback() -> Any:
@@ -1845,6 +1903,7 @@ def me() -> Any:
     user = current_user_from_token()
     if not user:
         return error_response("Not authenticated", 401)
+    log_open(user)
     return jsonify({"success": True, "user": serialize_user(user)})
 
 
